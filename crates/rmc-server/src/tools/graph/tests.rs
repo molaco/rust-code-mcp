@@ -30,13 +30,20 @@ use std::{
 };
 use tempfile::{Builder, TempDir};
 
-// Default-snapshot cases share `~/.local/share/search/graphs/...`. heed forbids
+// Default-snapshot cases share the default data directory's `graphs/` — the
+// test binary's own, not the user's (`test_data_dir` in `lib.rs`). heed forbids
 // opening the same env twice in the same process, so one async test runs those
 // cases sequentially instead of relying on `--test-threads=1`.
 static DEFAULT_SNAPSHOT_BUILT: OnceLock<()> = OnceLock::new();
 
+/// The directory the default-snapshot cases build and query: the WORKSPACE
+/// root, not this member's directory. The cases ask cross-crate questions
+/// (`rmc_graph::graph` imports, `rmc_indexing` dependencies, `rmc_graph`'s
+/// `loader::load` importers), and since a member-directory request indexes
+/// only that member (02bd485) a graph of `crates/rmc-server` holds none of
+/// them — `get_imports` answered "no node found for `rmc_graph::graph`".
 fn test_project_root() -> String {
-    env!("CARGO_MANIFEST_DIR").to_string()
+    test_workspace_root().display().to_string()
 }
 
 fn test_workspace_root() -> PathBuf {
@@ -163,6 +170,7 @@ async fn ensure_default_snapshot(directory: &str) {
         build_hypergraph(BuildHypergraphParams {
             directory: directory.to_string(),
             force_rebuild: Some(true),
+            crates: None,
         })
         .await
         .expect("build_hypergraph");
@@ -194,6 +202,7 @@ async fn mcp_round_trip_against_self() {
     let build = build_hypergraph(BuildHypergraphParams {
         directory: manifest_dir.to_string(),
         force_rebuild: Some(true),
+        crates: None,
     })
     .await
     .expect("build_hypergraph");
@@ -721,6 +730,7 @@ async fn crate_skeleton_round_trip() {
     build_hypergraph(BuildHypergraphParams {
         directory: workspace.clone(),
         force_rebuild: Some(true),
+        crates: None,
     })
     .await
     .expect("build workspace-root snapshot for crate_skeleton");
@@ -971,6 +981,9 @@ fn usage_summary_omits_navigation_fields() {
         category: "Read",
         consumer_module: Some("crate::module".to_string()),
         consumer_function: Some("crate::module::caller".to_string()),
+        consumer_item: Some("crate::module::caller".to_string()),
+        relation: rmc_graph::graph::model::UsageRelation::Read,
+        expansion: None,
     };
 
     let body = serde_json::to_value(&usage).unwrap();
@@ -991,6 +1004,8 @@ fn call_site_summary_omits_navigation_fields() {
         start: 10,
         end: 20,
         category: "Read".to_string(),
+        relation: rmc_graph::graph::model::UsageRelation::Call,
+        expansion: None,
     };
 
     let summary = serde_json::to_value(&call_site_views(vec![site.clone()], true)[0]).unwrap();
@@ -1000,11 +1015,29 @@ fn call_site_summary_omits_navigation_fields() {
     assert_eq!(summary["caller_qualified_name"], "crate::caller");
     assert_eq!(summary["callee_qualified_name"], "crate::callee");
     assert_eq!(summary["category"], "Read");
+    assert_eq!(summary["relation"], "Call");
 
     let full = serde_json::to_value(&call_site_views(vec![site], false)[0]).unwrap();
     assert_eq!(full["file"], "src/lib.rs");
     assert_eq!(full["start"], 10);
     assert_eq!(full["end"], 20);
+}
+
+#[test]
+fn unresolved_call_summary_omits_navigation_fields() {
+    use rmc_graph::graph::{NodeId, model::{UnresolvedCall, UnresolvedCallReason}};
+    let call = UnresolvedCall {
+        consumer_module: NodeId([1; 32]), consumer_item: Some(NodeId([2; 32])),
+        file: "src/lib.rs".to_owned(), start: 10, end: 13,
+        expression: "f".to_owned(), reason: UnresolvedCallReason::IndirectCallable,
+    };
+    let summary = serde_json::to_value(&unresolved_call_views(vec![call.clone()], true)[0]).unwrap();
+    assert_eq!(summary, serde_json::json!({"expression": "f", "reason": "IndirectCallable"}));
+    let full = serde_json::to_value(&unresolved_call_views(vec![call], false)[0]).unwrap();
+    assert_eq!(full["file"], "src/lib.rs");
+    assert_eq!(full["start"], 10);
+    assert_eq!(full["end"], 13);
+    assert!(full.get("consumer_item").is_none());
 }
 
 // -----------------------------------------------------------------
@@ -1115,7 +1148,7 @@ async fn build_codemap_rejects_bad_embedding_policy() {
 async fn similar_to_item_waits_for_workspace_lock() {
     let temp_dir = TempDir::new().unwrap();
     let locks = crate::mcp::WorkspaceLockRegistry::new();
-    let guard = locks.lock_exclusive(temp_dir.path()).await;
+    let guard = locks.lock_index_writer(temp_dir.path()).await;
     let call_locks = locks.clone();
     let directory = temp_dir.path().display().to_string();
 
@@ -1149,7 +1182,7 @@ async fn similar_to_item_waits_for_workspace_lock() {
 async fn build_codemap_waits_for_workspace_lock_before_search_cache_use() {
     let temp_dir = TempDir::new().unwrap();
     let locks = crate::mcp::WorkspaceLockRegistry::new();
-    let guard = locks.lock_exclusive(temp_dir.path()).await;
+    let guard = locks.lock_index_writer(temp_dir.path()).await;
     let call_locks = locks.clone();
     let directory = temp_dir.path().display().to_string();
 

@@ -86,14 +86,20 @@ use rmcp::{
 };
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tracing;
 
 use rmc_engine::parser::RustParser;
 
+use crate::deep_stack::with_semantic;
 use crate::semantic::SemanticService;
+use crate::tools::paths::require_absolute;
 
 fn validate_cargo_project_directory(project_path: &Path) -> Result<(), McpError> {
+    // Absolute first: the daemon does not share a cwd with the caller, so a
+    // relative directory would resolve — and then quietly answer — elsewhere.
+    require_absolute("directory", project_path)?;
+
     if !project_path.exists() {
         return Err(McpError::invalid_params(
             format!("directory does not exist: {}", project_path.display()),
@@ -110,7 +116,10 @@ fn validate_cargo_project_directory(project_path: &Path) -> Result<(), McpError>
 
     if !project_path.join("Cargo.toml").is_file() {
         return Err(McpError::invalid_params(
-            format!("directory is not a Cargo project: {}", project_path.display()),
+            format!(
+                "directory is not a Cargo project: {}",
+                project_path.display()
+            ),
             None,
         ));
     }
@@ -120,7 +129,7 @@ fn validate_cargo_project_directory(project_path: &Path) -> Result<(), McpError>
 
 /// Find the definition of a symbol using an explicit semantic service.
 pub(crate) async fn find_definition_with_semantic(
-    semantic: &Arc<Mutex<SemanticService>>,
+    semantic: &Arc<SemanticService>,
     symbol_name: &str,
     directory: &str,
     exact: bool,
@@ -128,38 +137,33 @@ pub(crate) async fn find_definition_with_semantic(
     let project_path = Path::new(directory);
     validate_cargo_project_directory(project_path)?;
 
-    tracing::debug!("Searching for definition of '{}' (exact={})", symbol_name, exact);
+    tracing::debug!(
+        "Searching for definition of '{}' (exact={})",
+        symbol_name,
+        exact
+    );
 
-    let locations = semantic
-        .lock()
-        .map_err(|e| McpError::internal_error(format!("Failed to acquire lock: {}", e), None))?
-        .symbol_search_with_exact(project_path, symbol_name, 50, exact)
-        .map_err(|e| McpError::internal_error(format!("Symbol search failed: {}", e), None))?;
-
-    if locations.is_empty() {
-        Ok(CallToolResult::success(vec![Content::text(format!(
-            "No definition found for symbol '{}'",
-            symbol_name
-        ))]))
-    } else {
-        let result = locations
-            .iter()
-            .map(|loc| loc.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        Ok(CallToolResult::success(vec![Content::text(format!(
-            "Found {} definition(s) for '{}':\n{}",
-            locations.len(),
-            symbol_name,
-            result
-        ))]))
-    }
+    let project = project_path.to_path_buf();
+    let symbol = symbol_name.to_string();
+    let budget = sweep_budget();
+    let answer = with_semantic(semantic, "find_definition", move |service| {
+        service
+            .symbol_search_within(&project, &symbol, 50, exact, budget)
+            .map_err(|e| McpError::internal_error(format!("Symbol search failed: {}", e), None))
+    })
+    .await?;
+    Ok(CallToolResult::success(vec![Content::text(swept_text(
+        "find_definition",
+        Noun::Definition,
+        symbol_name,
+        directory,
+        &answer,
+    ))]))
 }
 
 /// Find all references to a symbol using an explicit semantic service.
 pub(crate) async fn find_references_with_semantic(
-    semantic: &Arc<Mutex<SemanticService>>,
+    semantic: &Arc<SemanticService>,
     symbol_name: &str,
     directory: &str,
     exact: bool,
@@ -167,128 +171,211 @@ pub(crate) async fn find_references_with_semantic(
     let project_path = Path::new(directory);
     validate_cargo_project_directory(project_path)?;
 
-    tracing::debug!("Searching for references to '{}' (exact={})", symbol_name, exact);
+    tracing::debug!(
+        "Searching for references to '{}' (exact={})",
+        symbol_name,
+        exact
+    );
 
-    let locations = semantic
-        .lock()
-        .map_err(|e| McpError::internal_error(format!("Failed to acquire lock: {}", e), None))?
-        .find_references_by_name_with_exact(project_path, symbol_name, exact)
-        .map_err(|e| McpError::internal_error(format!("Find references failed: {}", e), None))?;
+    let project = project_path.to_path_buf();
+    let symbol = symbol_name.to_string();
+    let budget = sweep_budget();
+    let answer = with_semantic(semantic, "find_references", move |service| {
+        service
+            .find_references_within(&project, &symbol, exact, budget)
+            .map_err(|e| McpError::internal_error(format!("Find references failed: {}", e), None))
+    })
+    .await?;
+    Ok(CallToolResult::success(vec![Content::text(swept_text(
+        "find_references",
+        Noun::Reference,
+        symbol_name,
+        directory,
+        &answer,
+    ))]))
+}
 
-    if locations.is_empty() {
-        Ok(CallToolResult::success(vec![Content::text(format!(
-            "No references found for symbol '{}'",
-            symbol_name
-        ))]))
+/// The configured time budget is shared with rename planning.
+fn sweep_budget() -> std::time::Duration {
+    crate::semantic::position::sweep_duration()
+}
+
+/// What a swept answer lists.
+#[derive(Clone, Copy)]
+enum Noun {
+    Definition,
+    Reference,
+}
+
+/// The tool's text. An incomplete answer says so on its FIRST line, so a
+/// reader skimming the head of the list cannot take it for the whole, and
+/// the daemon log gets a line naming the call.
+fn swept_text(
+    tool: &str,
+    noun: Noun,
+    symbol_name: &str,
+    directory: &str,
+    answer: &crate::semantic::position::SweptAnswer,
+) -> String {
+    if let Some(why) = &answer.incomplete {
+        tracing::info!("{tool} '{symbol_name}' in {directory} is INCOMPLETE: {why}");
+    }
+    // A sweep that ran at all says what it cost, so a slow call in the log is
+    // told apart by its candidates and queries rather than guessed at.
+    let cost = answer.cost;
+    if cost.files_read > 0 {
+        tracing::info!(
+            "{tool} '{symbol_name}' in {directory}: name sweep read {} candidate file(s), {} \
+             rust-analyzer quer(ies); {} declaration search(es)",
+            cost.files_read,
+            cost.ra_queries,
+            cost.declaration_searches
+        );
+    }
+    let (plural, none) = match noun {
+        Noun::Definition => ("definition(s)", "No definition found"),
+        Noun::Reference => ("reference(s)", "No references found"),
+    };
+    let head = match &answer.incomplete {
+        Some(_) => "INCOMPLETE: ",
+        None => "",
+    };
+    let tail = answer
+        .incomplete
+        .as_deref()
+        .map_or_else(String::new, |why| format!("\nINCOMPLETE: {why}"));
+    if answer.locations.is_empty() {
+        // A path that resolved to nothing is not "unused": no declaration was
+        // found to have uses. Said so, with what was tried and what to ask
+        // instead, rather than in the words a dead item gets.
+        let unresolved = match symbol_name.rsplit_once("::") {
+            Some((owner, leaf)) if !owner.is_empty() && !leaf.is_empty() => format!(
+                ": the path resolves to no declaration — `{owner}` is neither a module \
+                 holding `{leaf}` nor a type or trait with an associated item `{leaf}`. \
+                 This does not mean unused; ask for `{leaf}` with exact=true"
+            ),
+            _ => String::new(),
+        };
+        format!("{head}{none} for symbol '{symbol_name}'{unresolved}{tail}")
     } else {
-        let result = locations
+        let result = answer
+            .locations
             .iter()
             .map(|loc| loc.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-
-        Ok(CallToolResult::success(vec![Content::text(format!(
-            "Found {} reference(s) for '{}':\n{}",
-            locations.len(),
+        format!(
+            "{head}Found {} {plural} for '{}':\n{}{tail}",
+            answer.locations.len(),
             symbol_name,
             result
-        ))]))
+        )
     }
 }
 
-/// Preview a rename using an explicit semantic service.
+/// Checked rename using the selected target's shared semantic service.
 pub(crate) async fn rename_symbol_with_semantic(
-    semantic: &Arc<Mutex<SemanticService>>,
-    symbol_name: &str,
-    new_name: &str,
+    semantic: &Arc<SemanticService>,
+    symbol_name: &str, new_name: &str, directory: &str,
+    file_path: Option<&str>, line: Option<u32>, column: Option<u32>,
+    kind: Option<String>, apply: bool, show_edits: bool,
+) -> Result<CallToolResult, McpError> {
+    validate_cargo_project_directory(Path::new(directory))?;
+    if line.is_some() != column.is_some() || (line.is_some() && file_path.is_none()) {
+        return Err(McpError::invalid_params("file_path, line, and column must be provided together for position-based rename", None));
+    }
+    if line == Some(0) || column == Some(0) {
+        return Err(McpError::invalid_params("line and column must be 1-based positive integers", None));
+    }
+    let step = crate::semantic::rename::plan::Step {
+        symbol: (!symbol_name.is_empty()).then(||symbol_name.to_owned()), new: new_name.to_owned(),
+        file: file_path.map(str::to_owned), line, column, kind, ..Default::default()
+    };
+    mover_with_semantic(semantic, directory, crate::semantic::mover::MoverRequest::Rename {
+        steps: vec![step], atomic: false,
+    }, apply, show_edits).await
+}
+
+/// Run a mover request (`move_item`, `rename_crate`) and answer with JSON:
+///
+/// ```json
+/// {"request": "move `a::foo` into `a::b`", "applied": true,
+///  "changed": [{"path": "/abs/src/b.rs", "edits": 1}],
+///  "written": ["/abs/src/b.rs"], "taken_in_directly": 0}
+/// ```
+///
+/// `changed` lists the files the edit touches whether or not it was applied;
+/// `written` the ones on disk now (empty without `apply`). With `show_edits`
+/// each changed file also carries its `changes` (`line`, `deleted`,
+/// `inserted`). JSON rather than prose because the main callers are scripts
+/// (the crate mover needs the file list) and an agent reads it as well.
+pub(crate) async fn mover_with_semantic(
+    semantic: &Arc<SemanticService>,
     directory: &str,
-    file_path: Option<&str>,
-    line: Option<u32>,
-    column: Option<u32>,
+    request: crate::semantic::mover::MoverRequest,
+    apply: bool,
+    show_edits: bool,
 ) -> Result<CallToolResult, McpError> {
     let project_path = Path::new(directory);
     validate_cargo_project_directory(project_path)?;
+    let project = project_path.to_path_buf();
+    let described = request.describe();
+    let outcome = with_semantic(semantic, "mover", move |service| {
+        service
+            .run_mover(&project, &request, apply)
+            .map_err(mover_mcp_error)
+    })
+    .await?;
 
-    tracing::debug!("Previewing rename '{}' → '{}'", symbol_name, new_name);
-
-    let preview = match (file_path, line, column) {
-        (Some(file_path), Some(line), Some(column)) => {
-            if line == 0 || column == 0 {
-                return Err(McpError::invalid_params(
-                    "line and column must be 1-based positive integers",
-                    None,
-                ));
+    let changed: Vec<serde_json::Value> = outcome
+        .edit
+        .files
+        .iter()
+        .map(|file| {
+            let mut entry = serde_json::json!({
+                "path": file.path,
+                "edits": file.changes.len(),
+            });
+            if show_edits {
+                entry["changes"] = serde_json::json!(file.changes);
             }
-
-            let input_path = Path::new(file_path);
-            let resolved_file_path = if input_path.is_absolute() {
-                input_path.to_path_buf()
-            } else {
-                project_path.join(input_path)
-            };
-
-            semantic
-                .lock()
-                .map_err(|e| McpError::internal_error(format!("Failed to acquire lock: {}", e), None))?
-                .rename_by_position(
-                    project_path,
-                    &resolved_file_path,
-                    line,
-                    column,
-                    symbol_name,
-                    new_name,
-                )
-                .map_err(rename_mcp_error)?
-        }
-        (None, None, None) => semantic
-            .lock()
-            .map_err(|e| McpError::internal_error(format!("Failed to acquire lock: {}", e), None))?
-            .rename_by_name(project_path, symbol_name, new_name)
-            .map_err(rename_mcp_error)?,
-        _ => {
-            return Err(McpError::invalid_params(
-                "file_path, line, and column must be provided together for position-based rename",
-                None,
-            ));
-        }
-    };
-
-    if preview.edits.is_empty() && preview.file_moves.is_empty() {
-        return Ok(CallToolResult::success(vec![Content::text(format!(
-            "Rename '{}' → '{}' produced no edits.",
-            symbol_name, new_name
-        ))]));
-    }
-
-    let mut out = format!(
-        "Rename preview for '{}' → '{}' (no files modified):\n\n",
-        symbol_name, new_name
-    );
-
-    if !preview.edits.is_empty() {
-        out.push_str(&format!("Text edits ({}):\n", preview.edits.len()));
-        for edit in &preview.edits {
-            out.push_str(&format!("  {}\n", edit));
-        }
-    }
-
-    if !preview.file_moves.is_empty() {
-        out.push_str(&format!("\nFile system changes ({}):\n", preview.file_moves.len()));
-        for mv in &preview.file_moves {
-            out.push_str(&format!("  {}\n", mv));
-        }
-    }
-
-    Ok(CallToolResult::success(vec![Content::text(out)]))
+            entry
+        })
+        .collect();
+    let answer = serde_json::json!({
+        "request": described,
+        "applied": apply,
+        "changed": changed,
+        "resources": outcome.edit.resources.iter().map(|r| serde_json::json!({
+            "path":r.path, "operation":if r.before.is_none() { "create" } else if r.after.is_none() { "delete" } else { "replace" },
+            "bytes_before":r.before.as_ref().map(Vec::len), "bytes_after":r.after.as_ref().map(Vec::len),
+            "contents":if show_edits { r.after.as_ref().and_then(|b| std::str::from_utf8(b).ok()) } else { None },
+        })).collect::<Vec<_>>(),
+        "moves": outcome.edit.moves,
+        "directories": outcome.edit.directories,
+        "notes": outcome.edit.notes,
+        "written": outcome.written,
+        "taken_in_directly": outcome.taken_in_directly,
+    });
+    Ok(CallToolResult::success(vec![Content::text(
+        serde_json::to_string_pretty(&answer).expect("a JSON value serializes"),
+    )]))
 }
 
-fn rename_mcp_error(error: anyhow::Error) -> McpError {
-    let message = format!("Rename failed: {}", error);
-
-    if is_rename_invalid_params(&message) {
-        McpError::invalid_params(message, None)
+/// The caller's mistake (rust-analyzer declined: no such item, name taken; a
+/// file changed under the edit) is `invalid_params`; anything else is the
+/// mover's own failure.
+fn mover_mcp_error(error: anyhow::Error) -> McpError {
+    let message = format!("{error:#}");
+    let data = error.downcast_ref::<crate::semantic::mover::ApplyFailure>()
+        .map(|failure| serde_json::json!({ "apply_state": failure }));
+    if is_rename_invalid_params(&message) || message.contains("rename plan:")
+        || message.starts_with(crate::semantic::mover::REFUSED)
+        || message.contains("file changed while preparing the edit")
+    {
+        McpError::invalid_params(message, data)
     } else {
-        McpError::internal_error(message, None)
+        McpError::internal_error(message, data)
     }
 }
 
@@ -526,8 +613,26 @@ pub(crate) async fn analyze_complexity(file_path: &str) -> Result<CallToolResult
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
+    #[test]
+    fn refactor_apply_error_keeps_typed_disk_state_for_logging() {
+        let mut failure = crate::semantic::mover::ApplyFailure::new("analysis synchronization failed");
+        failure.disk_state = "applied";
+        failure.analysis_state = "invalidated";
+        failure.written.push(Path::new("/fixture/src/a.rs").to_path_buf());
+        let error = mover_mcp_error(failure.into());
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        let state = &error.data.unwrap()["apply_state"];
+        assert_eq!(state["disk_state"], "applied");
+        assert_eq!(state["written"].as_array().unwrap().len(), 1);
+        assert_eq!(state["analysis_state"], "invalidated");
+
+        let failure = crate::semantic::mover::ApplyFailure::new("file changed while preparing the edit");
+        let error = mover_mcp_error(failure.into());
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(error.data.unwrap()["apply_state"]["disk_state"], "unchanged");
+    }
     #[tokio::test]
     async fn test_find_definition_invalid_project() {
         // /tmp is not a valid Cargo project, should return an error
@@ -550,6 +655,88 @@ mod tests {
     async fn test_get_dependencies_nonexistent_file() {
         let result = get_dependencies("/nonexistent/file.rs").await;
         assert!(result.is_err());
+    }
+
+    /// A partial answer says so in its first line and its last; a complete
+    /// one carries no marker.
+    #[test]
+    fn an_incomplete_reference_answer_says_so_first() {
+        use crate::semantic::position::SweptAnswer;
+        let location = crate::semantic::Location {
+            file_path: "/w/src/lib.rs".into(),
+            line: 3,
+            column: 5,
+            name: "reference".into(),
+            exact: true,
+        };
+        let partial = swept_text(
+            "find_references",
+            Noun::Reference,
+            "spawn",
+            "/w",
+            &SweptAnswer {
+                locations: vec![location.clone()],
+                incomplete: Some("time budget of 30 s exhausted".into()),
+                cost: Default::default(),
+            },
+        );
+        let lines: Vec<&str> = partial.lines().collect();
+        assert!(lines[0].starts_with("INCOMPLETE: Found 1 reference(s)"), "{partial}");
+        assert_eq!(lines.last().unwrap(), &"INCOMPLETE: time budget of 30 s exhausted");
+        let empty = swept_text(
+            "find_definition",
+            Noun::Definition,
+            "spawn",
+            "/w",
+            &SweptAnswer {
+                locations: Vec::new(),
+                incomplete: Some("cut".into()),
+                cost: Default::default(),
+            },
+        );
+        assert!(empty.starts_with("INCOMPLETE: No definition found"), "{empty}");
+        // An unresolved path says it did not resolve — not the words of an
+        // unused item — and what to ask instead; a bare name does not.
+        let unresolved = swept_text(
+            "find_references",
+            Noun::Reference,
+            "App::missing",
+            "/w",
+            &SweptAnswer {
+                locations: Vec::new(),
+                incomplete: None,
+                cost: Default::default(),
+            },
+        );
+        assert!(
+            unresolved.contains("resolves to no declaration")
+                && unresolved.contains("ask for `missing` with exact=true"),
+            "{unresolved}"
+        );
+        let bare = swept_text(
+            "find_references",
+            Noun::Reference,
+            "missing",
+            "/w",
+            &SweptAnswer {
+                locations: Vec::new(),
+                incomplete: None,
+                cost: Default::default(),
+            },
+        );
+        assert_eq!(bare, "No references found for symbol 'missing'");
+        let whole = swept_text(
+            "find_references",
+            Noun::Reference,
+            "spawn",
+            "/w",
+            &SweptAnswer {
+                locations: vec![location],
+                incomplete: None,
+                cost: Default::default(),
+            },
+        );
+        assert!(!whole.contains("INCOMPLETE"), "{whole}");
     }
 
     #[tokio::test]
@@ -575,6 +762,9 @@ mod tests {
             None,
             None,
             None,
+            None,
+            false,
+            false,
         )
         .await;
         assert!(result.is_err());
@@ -592,6 +782,9 @@ mod tests {
             Some("src/lib.rs"),
             Some(1),
             None,
+            None,
+            false,
+            false,
         )
         .await;
         assert!(result.is_err());
@@ -609,6 +802,9 @@ mod tests {
             Some("src/lib.rs"),
             Some(0),
             Some(1),
+            None,
+            false,
+            false,
         )
         .await;
         assert!(result.is_err());
@@ -642,19 +838,44 @@ mod tests {
 name = "rename_param_test"
 version = "0.1.0"
 edition = "2021"
-"#.trim_start(),
+"#
+            .trim_start(),
         )
         .expect("write manifest");
         fs::create_dir_all(dir.path().join("src")).expect("create src dir");
-        fs::write(
-            dir.path().join("src/lib.rs"),
-            "pub trait Engine {}\n",
-        )
-        .expect("write lib");
+        fs::write(dir.path().join("src/lib.rs"), "pub trait Engine {}\n").expect("write lib");
         dir
     }
 
-    fn test_semantic() -> Arc<Mutex<SemanticService>> {
-        Arc::new(Mutex::new(SemanticService::new()))
+    fn test_semantic() -> Arc<SemanticService> {
+        Arc::new(SemanticService::new())
+    }
+
+    /// `find_definition`, `find_references`, `rename_symbol`, `get_dependencies`,
+    /// `get_call_graph` and `analyze_complexity` all reach the filesystem through
+    /// this one validator, so the gate lives here rather than six times over.
+    ///
+    /// Mutation that must fail it: drop the `require_absolute` call — a relative
+    /// directory then passes whenever the daemon's own tree happens to contain a
+    /// `Cargo.toml`, and the tool answers about that project instead.
+    #[test]
+    fn a_relative_project_directory_is_refused() {
+        let err = validate_cargo_project_directory(Path::new("crates/rmc-server"))
+            .expect_err("a relative directory must be refused");
+
+        assert!(
+            err.message.contains("must be an absolute path"),
+            "got: {}",
+            err.message
+        );
+    }
+
+    /// Positive control: a real absolute project still validates, so the test
+    /// above is about relativeness and not about rejecting everything.
+    #[test]
+    fn an_absolute_project_directory_still_validates() {
+        let project = valid_temp_project();
+
+        validate_cargo_project_directory(project.path()).expect("an absolute project is fine");
     }
 }

@@ -11,7 +11,10 @@ Complete reference for all MCP tools provided by rust-code-mcp.
 | [`read_file_content`](#read_file_content) | Query | Read file contents |
 | [`find_definition`](#find_definition) | Analysis | Locate symbol definitions by name |
 | [`find_references`](#find_references) | Analysis | Find all usages of a symbol by name |
-| [`rename_symbol`](#rename_symbol) | Analysis | Preview renaming a symbol project-wide (no files modified) |
+| [`rename_symbol`](#rename_symbol) | Analysis | Checked JSON rename preview/apply, including module resources |
+| [`rename_batch`](#rename_batch) | Analysis | Atomic rename plans, shorthand merge and confined identifier sweeps |
+| [`move_item`](#move_item) | Analysis | Move an item into another module; writes files with `apply=true` |
+| [`rename_crate`](#rename_crate) | Analysis | Rename a workspace crate in `.rs` files; writes with `apply=true` |
 | [`get_dependencies`](#get_dependencies) | Analysis | List imports for a file |
 | [`get_call_graph`](#get_call_graph) | Analysis | Show function call relationships |
 | [`analyze_complexity`](#analyze_complexity) | Analysis | Calculate code complexity metrics |
@@ -19,6 +22,7 @@ Complete reference for all MCP tools provided by rust-code-mcp.
 | [`health_check`](#health_check) | Index | Check system status |
 | [`clear_cache`](#clear_cache) | Index | Clear corrupted cache/index files |
 | [`build_hypergraph`](#build_hypergraph) | Graph: Build | Build/reuse persisted workspace hypergraph |
+| [`export_graph`](docs/GRAPH_COMPLETE_EXPORT.md) | Graph: Export | Lossless pinned canonical rows, metadata, typed observations and provenance; cursor pagination |
 | [`get_imports`](#get_imports) | Graph: Imports/Exports | List `use`/extern-crate imports of a module |
 | [`get_exports`](#get_exports) | Graph: Imports/Exports | Items visible to a consumer module |
 | [`get_reexports`](#get_reexports) | Graph: Imports/Exports | `pub use` subset of get_exports |
@@ -26,8 +30,8 @@ Complete reference for all MCP tools provided by rust-code-mcp.
 | [`who_imports`](#who_imports) | Graph: Reverse Lookup | Every importer of a symbol |
 | [`who_uses`](#who_uses) | Graph: Reverse Lookup | Every non-import reference (file:byte hits) |
 | [`who_uses_summary`](#who_uses_summary) | Graph: Reverse Lookup | who_uses aggregated per consumer module |
-| [`who_calls`](#who_calls) | Graph: Call Graph | Every fn-body reference to a target fn |
-| [`calls_from`](#calls_from) | Graph: Call Graph | Outgoing references from a caller fn body |
+| [`who_calls`](#who_calls) | Graph: Call Graph | Call/TraitDispatch sites to a function |
+| [`calls_from`](#calls_from) | Graph: Call Graph | Outgoing calls and explicit unresolved sites |
 | [`call_graph`](#call_graph) | Graph: Call Graph | Bounded recursive descent of call edges |
 | [`callers_in_crate`](#callers_in_crate) | Graph: Call Graph | who_calls filtered by caller's crate |
 | [`recursive_callers_count`](#recursive_callers_count) | Graph: Call Graph | Reverse BFS counting transitive callers |
@@ -159,7 +163,10 @@ Found 1 definition(s) for 'RustParser':
 **Notes:**
 - First query triggers lazy loading of rust-analyzer (~120ms)
 - Subsequent queries are instant (<10ms)
-- Only searches local project code (not dependencies)
+- A bare name searches the project's own code; an item of std or a dependency is found by its path: `std::thread::spawn`, `tokio::spawn`. Hits are named by the path's last segment, which is what `exact` compares.
+- A path through a type or a trait names its associated item: `App::new`, `Vec::new`, `Option::map`, `Shape::area`, `crate_a::Widget::new`. The owner is looked up in the index, else resolved like a `use` from the project's crates (prelude types, dependencies); then its inherent impls, and only if they have no such item, the trait impls for the type and the traits' provided methods. The same in `find_references`. A path that resolves to nothing says so (`the path resolves to no declaration … ask for `new` with exact=true`) — that is not "unused".
+- `exact=true` asks the index for full-name matches directly, so a short name (`new`, `spawn`) is not crowded out by long names that merely contain its letters.
+- A name the index lacks (a struct field) is looked for by a sweep over the project's files, bounded like `find_references`' (`RMC_SWEEP_BUDGET_SECS`); a cut answer starts with `INCOMPLETE:`.
 
 ---
 
@@ -192,68 +199,184 @@ Found 21 reference(s) for 'RustParser':
 ...
 ```
 
+**Notes:**
+- References are searched for full-name matches only. Without `exact=true` the fuzzy matches of the index (`target_dir`, `retarget` for `target`) are listed by their declarations (`exact=false` lines), not searched: ask for the full name of the one you meant.
+- Name an item of std or a dependency by its path (`std::thread::spawn`): its references are collected from the project's own files only — each occurrence of the name is resolved with goto-definition and kept if it lands on that item, so `Builder::spawn` or a local `fn spawn` do not count. The declaration line points into the library's sources. Only library items whose name matches in full are searched this way; a loose (fuzzy) library hit is not. Files the table of uses already describes (built in the background after a load, on `RMC_USES_THREADS` threads, 1 by default; an edit inside a fn body leaves only that file to rebuild, a signature edit its crate and the crates depending on it) are answered from it without a query; only the rest are swept.
+- `Type::method` / `Trait::method` paths resolve through the type as in `find_definition` (`Vec::new`, `Option::map`, `App::new` — not `Other::new`). Only the project's local crates count as its files: a dependency's generated code under `target/…/out/` or a vendored registry crate under the root is a library.
+- **Time budget.** The two file sweeps — the library-item sweep above and the token sweep for names the symbol index lacks (struct fields) — stop after `RMC_SWEEP_BUDGET_SECS` (default 30 s; the same budget applies to `find_definition`'s token sweep). A cut answer lists what was found until then and says so on its first and last lines: `INCOMPLETE: Found N reference(s) …` / `INCOMPLETE: time budget of 30 s exhausted in the library-item sweep: K of M project files searched …`. Narrow the query (`exact=true`, a full path) and ask again. The daemon log gets a `… is INCOMPLETE` line for the call.
+
 ---
 
 ### rename_symbol
 
-Preview a project-wide rename of a Rust symbol using rust-analyzer. **Read-only** — returns the set of edits and file moves that *would* be applied, without modifying any files. Apply the edits yourself if the preview looks correct.
+Checked project-wide Rust rename. Preview is the default (`apply=false`): it
+computes the plan without changing source files or Git. `apply=true` publishes
+through the same workspace/file locks, source-byte checks, recovery and analysis
+refresh as `move_item`. Resource operations include module files, whole module
+subtrees, binary assets and empty directories. The next semantic query sees the
+new tree. Do not replay a call after losing its response; inspect disk first.
+Publication is recoverable, not crash-atomic; failure data is the shared
+`apply_state` described under `move_item`.
 
-The symbol is resolved by exact leaf name. If multiple symbols share the name, the call fails with an "Ambiguous symbol" error and lists actionable candidates. Rerun with `file_path`, `line`, and `column` from the candidate list to disambiguate. rust-analyzer may also refuse the rename (e.g. for keywords, fields of trait impls in foreign crates, or names that would conflict).
+| Parameter | Meaning |
+|---|---|
+| `directory` | Absolute Cargo workspace root |
+| `symbol_name`, `new_name` | Exact current symbol/path and new Rust name |
+| `file_path` | Optional workspace-relative or absolute candidate file filter |
+| `kind` | Optional LSP kind name: `module`, `struct`, `enum`, `function`, `method`, `field`, `constant`, `interface`, `enum-member`, `variable`, `type-param`; also `type-alias`, `union` |
+| `line`, `column` | Together with file_path: 1-based UTF-8 **byte** coordinates. The token must match symbol_name. At a concrete position, an empty symbol_name asks the Rust lexer to read the identifier. |
+| `target` | Optional Cargo target; the shared target-context rules below apply |
+| `apply` | Default false; write and synchronize analysis when true |
+| `show_edits` | Include deleted/inserted text and resource contents in JSON |
 
-**Also useful as a dry-run probe** (beyond actually renaming):
+Name search uses the exact `find_definition` resolver, including fields and
+`Type::method` paths. Multiple candidates or an incomplete sweep are refused;
+file/kind filters must leave exactly one candidate. A position bypasses name
+search while retaining the expected-token and optional kind checks. Unicode and
+raw identifiers are supported. rust-analyzer may refuse keywords/foreign items;
+it does not reliably detect local shadowing or every macro-body reference.
+Inspect remaining old names and compile affected targets after applying.
 
-- **Exact reference inventory.** Pass `new_name = symbol_name` to get every byte-precise reference RA can resolve — including method calls, trait-impl headers, `use` paths, and macro-expanded refs RA can trace. Stricter than `who_uses`, narrower than `find_references` (which also catches comments / docs).
-- **Refactor legality check.** RA refuses keywords, foreign-crate items, and identifier conflicts. The refusal reason tells you whether a refactor is even possible before you commit.
-- **Dead-symbol verification.** If the only edit is the definition site, the symbol is truly unreferenced — even by macro-expanded callers that `who_uses` may miss.
-- **Cross-crate blast radius.** Group edits by crate path prefix to see whether a change is internal or touches a public API.
-- **Trait dispatch enumeration.** Renaming a trait method returns every `impl` method and every dispatch site, including RA-resolvable `dyn T` calls.
-- **Module / file rename preview.** `file_moves` shows the required filesystem reorganization for module-level renames.
+```json
+{"directory":"/path/to/project","symbol_name":"App::new",
+ "new_name":"create","apply":false,"show_edits":true}
+```
 
-See `skills/rmc-rename-symbol/SKILL.md` for the full workflow.
+The JSON answer has `applied`, `changed` (path/edit count, plus `changes` when
+requested), `resources` (create/delete/replace, byte sizes, optional contents),
+`directories`, `moves` (absolute source/destination pairs), `notes`, `written`
+and `taken_in_directly`. A rename-to-self preview can inspect RA's reference
+edits. `moves` is also how sequential clients follow original file paths.
+
+### rename_batch
+
+Atomic semantic rename batch on the same analysis context and source snapshot.
+Parameters: `directory`, optional `target`, `steps`, `apply` (default false),
+`show_edits`. Answer and checked writer are the same as `rename_symbol`.
+
+A step has `new` and either `symbol` (optionally filtered by `file` and `kind`),
+or `file`, `line` and exactly one of `column` (UTF-8 bytes) / `character`
+(UTF-16 code units), all 1-based. Exact matching and ambiguity refusal are the
+same as single rename. `old` with file/line locates a Rust identifier on that
+line at execution time. Unknown step fields are rejected.
+
+All atomic steps see the untouched tree. Identical edits are deduplicated;
+conflicting replacements and overlaps fail before writing. Struct shorthand
+merges field/local renames to `field: local` (or a single name when equal),
+including RA's paired insertion form. A redundant ` as Name` alias at the end
+of a replacement is folded. Other boundary insertions are conflicts.
+Resource operations are refused in atomic mode: use sequential `rename_symbol`
+calls for modules and follow `moves`. Every failed atomic step leaves the whole
+batch unwritten; `--keep-going` in clients never enables partial atomic writes.
+
+A sweep step is `{ "file":"src/a.rs", "ident":"old", "new":"new",
+"confine":["src/a.rs"] }`. It tries Rust code occurrences with semantic rename,
+deduplicates covered uses, and reports refused/escaping occurrences in `notes`.
+`confine` defaults to the file; edits outside it and resource operations are
+excluded. Ordinary comments/strings are left alone. Inspect destination names
+for shadowing before a sweep; inspect escaping names and compile afterwards.
+
+The supported Python entry points are `ra.py rename`, `ra.py rename-batch`
+(`FILE LINE OLD NEW` spec) and `ra_rename_batch.py` (JSON plan, `--atomic`). They
+use shared MCP, accept `--target`, and never start another RA. Sequential apply
+refreshes analysis before the next step and follows moved files/directories;
+sequential dry-run previews independent steps against the original tree,
+without simulating prior writes. A plan depending on earlier renames can
+therefore fail in dry-run. Clients check advertised rename apply support before
+sending a call to an older installed daemon.
+
+See `skills/rmc-rename-symbol/SKILL.md` for the workflow.
+
+---
+
+### move_item
+
+Use this semantic operation (or its `item_mv` alias) for items. File/inline
+modules and filesystem batches use [`mod_mv`/`file_mv`](#mod_mv-file_mv-item_mv-checked-transfer-plans).
+
+**Cargo target context:** `find_definition`, `find_references`, `rename_symbol`, `rename_batch`,
+`move_item`/`item_mv`, `rename_crate`, `mod_mv` and `file_mv` accept optional
+`target`: a Cargo target triple or an absolute target JSON specification path.
+Omit it to follow Cargo configuration (including `build.target`); config changes
+still reload that default context. An explicit host triple overrides an embedded
+workspace default without editing `.cargo/config.toml` or starting another RA
+process. Unknown targets fail before edits are computed or written.
+
+Contexts are keyed by canonical workspace and requested target. They share the
+runtime's admission gate, context limit, GC and workspace writer lock. Loading a
+new target still costs an analysis database. `runtime_status` lists each context's
+`target` (`null` means Cargo default); workspace clear drops all its contexts,
+and workspace memory reports sum their rows. Apply serializes across targets and
+invalidates sibling target contexts before answering, including failed writes.
+
+Target triples do not select Cargo lib/bin identities. Mover paths use Rust
+source spelling (`my_lib::module::item`, `separate_bin::module::item`). Hypergraph
+labels such as `my_lib[lib]` and `separate_bin[bin]` are **not accepted** by mover,
+as with the legacy LSP. A lib and bin with the same name have no explicit mover
+selector yet; do not strip a hypergraph label and assume it selects that target.
+
+
+Move a Rust item (fn, struct, enum, trait, const, static, type alias, …) into another **existing** module, with rust-analyzer's `move_item_to_module` plus source-side declaration checks: resolved references in the loaded Cargo context are rewritten, paths inside the item are re-spelled against its new home, a private neighbour the item uses is widened, and an import is added where a bare reference is left behind. Both ends are named by absolute path, as `use` spells them — there is no cursor, so a script or an agent can call it.
+
+**Writes files only with `apply=true`.** Without it the edit is computed and reported, nothing is written.
+
+With `apply=true`:
+
+- **Checked, serialized writing with recovery.** Applies for a workspace are serialized through analysis synchronization; overlapping file batches also take writer locks. Every touched file is checked against the analysis text before staging and again before replacement; a stale text or symbolic link is refused. Unique sibling files stage the replacements and originals. A late rename failure rolls back earlier replacements while their text is still ours. An external edit or a failed rollback is preserved and reported, with original backups retained for recovery. This is not a multi-file atomic transaction: readers can see intermediate files, and process death or power loss is not rolled back.
+- **Seen before a successful answer.** A write failure invalidates the cached analysis so the next request loads the actual disk contents. If synchronization fails after writing, the error reports the written paths and invalidation; the files stay written. On success, the analysis takes the written texts in before the call returns, so the next `move_item` — a batch of moves into one file — is computed against the text this one wrote. (A file rewritten twice within the kernel's timestamp tick keeps its stamp; such files are compared by text and patched in directly: `taken_in_directly`.)
+- No file is created, moved or deleted. The destination module must exist; create it (file and `mod` line) first — the daemon sees new files by itself.
+
+Imports are added with rust-analyzer's default settings (`imports.granularity.group = crate`, `imports.prefix = crate`, grouped). Source-side checks supplement references in unit tests, bins, integration tests and examples. An intra-crate type move retains field visibility domains with explicit `pub(in …)` paths when the destination lies inside them; a move requiring broader field access is refused until the caller makes that visibility explicit.
+
+Declarative macro inputs are checked by declaration identity. A shared `macro_rules!` body is changed only when all its local invocations agree on the referenced definition; uninstantiated, exported or ambiguous bodies that may refer to the item are refused before writing. Macro metavariable paths are refused when a repair would be needed. Proc macros are not expanded in the daemon's analysis: a potentially affected opaque input is refused, while references generated only by a proc macro are outside coverage. Inactive Cargo configurations and arbitrary generated code are not a completeness guarantee; compile and test the affected targets after applying.
+
+The call is never repeated by the client relay on a new daemon (it writes files). After losing a response, inspect the source tree and query its current definitions before issuing a new apply: the operation has no idempotency token or exactly-once guarantee. The project is loaded `Full` if it is not already.
 
 **Parameters:**
 | Name | Type | Required | Description |
 |------|------|----------|-------------|
-| `symbol_name` | string | Yes | Symbol leaf name to rename — must match exactly unless `file_path`/`line`/`column` selects a concrete position |
-| `new_name` | string | Yes | New name (must be a valid Rust identifier) |
-| `directory` | string | Yes | Project root directory containing Cargo.toml |
-| `file_path` | string | No | Optional file path for position-based disambiguation. Relative paths are resolved from `directory`; must be provided with `line` and `column`. |
-| `line` | integer | No | Optional 1-based line for position-based disambiguation; must be provided with `file_path` and `column`. |
-| `column` | integer | No | Optional 1-based column for position-based disambiguation; must be provided with `file_path` and `line`. |
+| `directory` | string | Yes | Project root directory containing Cargo.toml (absolute) |
+| `target` | string | No | Cargo target triple or absolute target JSON path; omitted follows Cargo configuration |
+| `item` | string | Yes | Absolute path of the item: `my_crate::a::foo` |
+| `destination` | string | Yes | Absolute path of an existing module: `my_crate::b` |
+| `apply` | boolean | No | Write the files (default `false`) |
+| `show_edits` | boolean | No | Include every text edit (`line`, `deleted`, `inserted`) per file (default `false`) |
 
-**Example:**
+**Returns:** JSON —
 ```json
 {
-  "symbol_name": "parse_file",
-  "new_name": "parse_source_file",
-  "directory": "/path/to/project"
+  "request": "move `my_crate::a::foo` into `my_crate::b`",
+  "applied": true,
+  "changed": [
+    {"path": "/path/to/project/src/a.rs", "edits": 1},
+    {"path": "/path/to/project/src/b.rs", "edits": 1},
+    {"path": "/path/to/project/src/lib.rs", "edits": 1}
+  ],
+  "written": ["/path/to/project/src/a.rs", "/path/to/project/src/b.rs", "/path/to/project/src/lib.rs"],
+  "taken_in_directly": 0
 }
 ```
 
-**Disambiguated example:**
-```json
-{
-  "symbol_name": "Engine",
-  "new_name": "ChartEngine",
-  "directory": "/path/to/project",
-  "file_path": "/path/to/project/crates/chart-engine-sdk/src/engine.rs",
-  "line": 26,
-  "column": 11
-}
-```
+Errors: rust-analyzer declining (`rust-analyzer refused to move …: <reason>` — a path naming no item, a name already taken in the destination) and a changed file are `invalid_params`. Writing/synchronization failures carry an `ApplyFailure` outcome: `disk_state` (`unchanged`, `rolled_back`, `partial`, `applied`), `written`, `restored`, `uncertain`, retained `backups`, `analysis_state` and `retry_safe=false`. `written` lists replacements not restored; a path in `uncertain` may have changed externally. Check this outcome before any new apply.
 
-**Returns:** A list of text edits (file:start_line:start_col-end_line:end_col → new_text) and any file system moves rust-analyzer would perform (e.g. when renaming a module that owns its own file).
+---
 
-**Example output:**
-```
-Rename preview for 'parse_file' → 'parse_source_file' (no files modified):
+### rename_crate
 
-Text edits (4):
-  /path/to/project/src/parser/mod.rs:121:12-121:22 → "parse_source_file"
-  /path/to/project/src/parser/mod.rs:148:9-148:19 → "parse_source_file"
-  /path/to/project/src/indexing/indexer_core.rs:64:30-64:40 → "parse_source_file"
-  /path/to/project/src/indexing/indexer_core.rs:88:23-88:33 → "parse_source_file"
-```
+Rename a workspace crate in Rust source, with rust-analyzer's `rename_crate` plus the same source-side checks as `move_item`: resolved references to it by its lib name in paths and `use` items across the workspace becomes the new name (text inside comments and strings is not touched). **`.rs` files only** — the package's `Cargo.toml`, the dependents' manifests, the package directory and `Cargo.lock` are the caller's; after the caller rewrites the manifests, the daemon reloads the workspace by itself at the next query.
+
+`crate_name` is the lib name as `use` spells it (`my_crate`, not `my-crate`). A package whose bin shares the name is told apart by the lib; two packages with libs of the same name are refused.
+
+`apply`, checked writing with recovery, macro coverage/refusals, the answer and the errors are as for [`move_item`](#move_item). On a large workspace the edit can take minutes and touch hundreds of files.
+
+**Parameters:**
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+| `directory` | string | Yes | Project root directory containing Cargo.toml (absolute) |
+| `crate_name` | string | Yes | Current lib name |
+| `new_name` | string | Yes | New lib name |
+| `apply` | boolean | No | Write the files (default `false`) |
+| `show_edits` | boolean | No | Include every text edit per file (default `false`) |
 
 ---
 
@@ -489,8 +612,9 @@ Build or reuse a persisted workspace hypergraph snapshot (HIR-driven, `no_deps=f
 **Parameters:**
 | Name | Type | Required | Description |
 |------|------|----------|-------------|
-| `directory` | string | Yes | Workspace root (directory containing Cargo.toml) |
+| `directory` | string | Yes | Graph scope: a workspace root, one member's directory, or any directory inside a workspace (a group of members; no `Cargo.toml` of its own needed) |
 | `force_rebuild` | boolean | No | Force a rebuild even if a snapshot for the current fingerprint already exists (default: false) |
+| `crates` | string[] | No | Only these member packages under `directory` (a package's bins come with it). Part of the fingerprint: another set is a full rebuild. An unknown name — or a member outside `directory` — is an error listing the available ones |
 
 **Example:**
 ```json
@@ -499,6 +623,28 @@ Build or reuse a persisted workspace hypergraph snapshot (HIR-driven, `no_deps=f
   "force_rebuild": false
 }
 ```
+
+A group of members with cross-crate edges between them, without the rest of
+the workspace:
+```json
+{
+  "directory": "/repo/crates/backend/store",
+  "crates": ["store_core", "tsdb_engine", "wal"]
+}
+```
+Graph tools then take the same `directory`. Calls from the scope's crates into
+crates outside it come back as `TargetOutsideGraph` in `calls_from`.
+
+**Scope rules:**
+- The crates are the workspace members whose lib/bin target roots lie under
+  `directory` (vendored patch crates under it too, unless `crates` is given).
+  Integration tests, benches, examples and build scripts are never in the graph.
+- `cargo metadata` and rust-analyzer load through the nearest `Cargo.toml` at
+  or above `directory`.
+- The fingerprint also covers the inputs above `directory` that decide how it
+  builds: the workspace's `Cargo.toml` and `Cargo.lock` (when `directory` is
+  below the workspace root) and every ancestor's `.cargo/config(.toml)` and
+  `rust-toolchain(.toml)`. A change there is a full rebuild.
 
 **Returns:**
 ```json
@@ -510,13 +656,16 @@ Build or reuse a persisted workspace hypergraph snapshot (HIR-driven, `no_deps=f
   "binding_count": 5678,
   "usage_count": 9012,
   "reused": true,
-  "snapshot_path": "/.../snapshot/.../db"
+  "snapshot_path": "/.../snapshot/.../db",
+  "crates": ["wal[lib]@wal/src/lib.rs", "store_admin[bin]@store_core/src/bin/store_admin/main.rs", "..."]
 }
 ```
 
 **Notes:**
 - Runs `loader::load` + the full extract pass + LMDB writes synchronously on a blocking thread.
 - `reused: true` means the existing snapshot's fingerprint matched and no rebuild was needed.
+- `crates` lists the crate groups (`name[kind]@root`, relative to `directory`) the snapshot
+  holds — check it before trusting a zero from a graph query about some crate.
 
 ---
 
@@ -644,7 +793,12 @@ Find every workspace module that imports the given symbol (matched by qualified 
 
 #### who_uses
 
-List every non-import reference to the given symbol (file path + byte range + Read/Write/Test/Other category). Complements `who_imports`, which only enumerates `use` edges.
+List resolved non-import references with file/byte range, Read/Write/Test/Other
+category, semantic `relation`, lexical `consumer_module`, nearest
+`consumer_item` and optional `consumer_function`. Relations are `Call`,
+`TraitDispatch`, `FunctionReference`, `TypeRef`, `Construct`, `Read`, `Write`,
+`Use`, and `Implements`; imports remain separate bindings. `Unknown` is reserved
+for the legacy reference extractor. Schema v15 requires rebuilding v14 snapshots.
 
 **Parameters:**
 | Name | Type | Required | Description |
@@ -698,11 +852,22 @@ Aggregation rollup of `who_uses`: every non-import reference grouped by consumer
 
 ---
 
+Schema v16 uses distinct Cargo target identities and stable declaration ids
+across byte-offset shifts. Ambiguous lib/bin paths require `app[lib]::helper`
+or `app[bin]::helper`. Non-summary usage/call sites include macro expansion
+provenance. `build_hypergraph.usage_counts` distinguishes observations, physical
+source sites and expanded observations. See the
+[identity/snapshot contract](docs/GRAPH_IDENTITY_AND_SNAPSHOT.md) for exact units,
+slice consistency, immutable force rebuilds and coverage limits.
+
 ### Call Graph (Layer 10)
 
 #### who_calls
 
-Layer 10 call graph: every non-import reference to the target function whose call site sits inside another function body. References in const initializers, type aliases, and other non-function scopes are excluded — use `who_uses` to see all reference sites.
+Only `Call` and `TraitDispatch` sites from function bodies. Function values,
+types and other uses are excluded; `who_uses` retains all resolved relations.
+Concrete trait calls name the known implementation; generic/dyn calls name
+the contract without claiming a unique runtime implementation.
 
 **Parameters:**
 | Name | Type | Required | Description |
@@ -723,7 +888,7 @@ Layer 10 call graph: every non-import reference to the target function whose cal
 {
   "target": "my_crate::module::do_thing",
   "call_sites": [
-    { "caller": "my_crate::other::caller_fn", "file": "src/other.rs", "start": 512, "end": 520, "category": "Read" }
+    { "caller_qualified_name": "my_crate::other::caller_fn", "callee_qualified_name": "my_crate::module::do_thing", "file": "src/other.rs", "start": 512, "end": 520, "category": "Other", "relation": "Call" }
   ]
 }
 ```
@@ -734,7 +899,9 @@ Layer 10 call graph: every non-import reference to the target function whose cal
 
 #### calls_from
 
-Layer 10 call graph: every non-import reference made from the body of the caller function. References in const initializers, type aliases, and other non-function scopes are excluded.
+Only outgoing `Call` and `TraitDispatch` sites from the caller's body.
+For `register(leaf)`, `register` is a call and `leaf` is a FunctionReference
+visible through `who_uses`, not a second call.
 
 **Parameters:**
 | Name | Type | Required | Description |
@@ -750,7 +917,16 @@ Layer 10 call graph: every non-import reference made from the body of the caller
 }
 ```
 
-**Returns:** `{ caller, call_sites: [{ callee, file, start, end, category }] }`.
+**Returns:** `{ caller, call_sites: [{ callee_qualified_name, file, start, end, category, relation }], unresolved_calls: [...] }`.
+
+`unresolved_calls` holds all observed unresolved sites of this lexical owner,
+independent of resolved-call pagination, with file/byte range, expression and
+reason (`IndirectCallable`, `TargetOutsideGraph`, `Unresolved`). Calls via local
+variables remain indirect even if a fn-item type happens to reveal the assigned
+function. Summary mode omits navigation fields; raw owner IDs remain in the
+stored graph, and the response's `caller` identifies the lexical owner.
+No full points-to analysis, implicit operator/desugaring coverage,
+proc-macro expansion or build-script output is promised.
 
 **Notes:** Calls from closures attribute to the enclosing fn.
 
@@ -915,7 +1091,9 @@ All cross-crate consumer→producer edges in the workspace, with the symbols car
 
 **Returns:** `{ edges: [{ consumer_crate, producer_crate, symbols: [...], total_refs }] }`.
 
-**Notes:** Cross-crate method calls and trait method dispatch are NOT captured in usage counts — Layer 4 doesn't extract impl-block items as Item nodes, so `usage_count` reflects only references to module-level items.
+**Notes:** Usage counts include resolved cross-crate methods and trait references;
+they count references of all relations, not calls. Generic/dyn dispatch can retain
+only a contract target. Inspect `calls_from.unresolved_calls` for known resolution gaps.
 
 ---
 
@@ -2011,3 +2189,293 @@ build_hypergraph (one-time per fingerprint, ~5-18s cold)
 | build_hypergraph (reused snapshot) | ~10ms |
 | Hypergraph read tool (cached snapshot) | <10ms server-side |
 | unsafe_audit / mut_static_audit | dominated by workspace load (~2-3s) — live, not cached |
+
+## Full tool descriptions (moved out of `tools/list`)
+
+Until 2026-10-28 the descriptions below were served verbatim in `tools/list`, so every client
+paid for them on each tool lookup. The served descriptions are now short (what the tool returns,
+when to choose it, the one caveat that matters); the full text is kept here unchanged so nothing
+the longer versions said is lost. Long parameter descriptions that were shortened are listed
+under their tool as well.
+
+### `analysis_memory` (full)
+
+Report what a LOADED rust-analyzer analysis is holding, per salsa ingredient: memo count, stack, metadata, and — for the queries that declare a heap size — the heap behind them, largest first. Reads a live analysis and refuses to load one, because a database built to answer the question measures a cold start instead of the daemon. `heap` is absent where nothing measures it (counted, not weighed) and a lower bound where present, so compare `accounted_bytes` against `rss_kib` rather than treating it as a budget. `process` covers the whole daemon: `lines` partition rss + swap into file mappings, anonymous memory outside the allocator, allocator free space (fragmentation), salsa of every loaded project, rust-analyzer's global interners, and the unattributed rest; plus the interners and the largest mappings by name. `top` also caps those two lists.
+
+- `directory`: Workspace root of an analysis this daemon has ALREADY loaded. The tool will not load one to answer: a database built for the question measures a cold start, not what the daemon is holding. Pass a path runtime_status lists under `semantic`.
+
+### `build_codemap` (full)
+
+Build a task-conditioned subgraph (codemap) of the indexed workspace.
+
+Returns nodes/edges/hierarchy focused on the prompt. Edges come from the
+HIR-driven hypergraph: Call, TraitDispatch, FunctionReference, TypeRef,
+Constructs, Reads, Writes, Uses and Implements stay distinct. Concrete trait
+calls retain known impl targets; generic/dyn dispatch retains the contract.
+Unknown indirect targets are not guessed; inspect calls_from.unresolved_calls.
+This bounded, deduplicated view is not a complete graph export and its
+weight=1 is set membership, not source/expansion count or execution frequency.
+
+Tunable defaults: max_nodes=80 (cap 500), depth=3 (cap 5),
+max_incoming_per_node=8, embedding_policy='no_rerank', format='json'.
+
+Seed source: pass `task_prompt` for HybridSearch-driven seeds (requires
+`index_codebase` to have populated the vector store / tantivy index), OR
+`seed_qualified_names` for direct lookup. At least one of the two must
+be supplied. `task_prompt` seed lookup uses embedding_profile when set;
+otherwise it defaults to local-cpu-small.
+
+Choosing between them: `task_prompt` is best for exploratory queries
+against documented APIs; the underlying hybrid search (BM25 + vector
+embeddings against doc comments) favors public surfaces with rich
+docstrings, and many search hits fail to snap to an indexed Item span
+(reported in `Codemap.diagnostics`). For pinpoint navigation to a
+specific implementation, prefer `seed_qualified_names`. The hypergraph
+indexes items of every visibility, private ones included; what it does
+not store is items declared inside function bodies, methods of trait
+impls, and anything under `#[cfg(test)]` — those can't be referenced by
+qualified name. Unresolved names go to `Codemap.diagnostics`; if the
+leaf fails but its parent module resolves, the diagnostic says the leaf
+is a typo or not indexed.
+
+Output: `format='json'` returns the full `Codemap` JSON (nodes, edges,
+hierarchy, stats, diagnostics). `format='mermaid'` returns a
+`flowchart LR` rendering with seeds highlighted via a `:::seed` class.
+`format='outline'` returns a flat indented text outline sorted by
+qualified name. `format='all'` wraps the three under a single JSON
+object. Requires `build_hypergraph` to have been called for the
+workspace.
+
+- `embedding_profile`: Optional embedding profile for task_prompt HybridSearch seed lookup. Default: local-cpu-small. Use local-gpu-small or another local-qwen3 profile to explicitly opt into local CUDA.
+- `seed_qualified_names`: Override seeds by qualified name. The hypergraph indexes items of every visibility, private ones included; items declared inside function bodies, methods of trait impls and items under `#[cfg(test)]` are not stored as nodes and can't be referenced this way. Names that fail to resolve are surfaced in Codemap.diagnostics rather than erroring out; if the leaf fails but its parent module resolves, the diagnostic says the leaf is a typo or not indexed.
+- `task_prompt`: Natural-language task description. Required unless seed_qualified_names is supplied. Best for exploratory queries against documented APIs — HybridSearch weighs token frequency in doc comments, so verbose-doc public surfaces rank highest. For pinpoint navigation to a specific implementation, prefer seed_qualified_names. Search hits that don't snap to an indexed Item are surfaced in Codemap.diagnostics with per-failure-mode counts (path-norm, line-resolve, kind-filter).
+
+### `build_hypergraph` (full)
+
+Build or reuse an immutable HIR workspace graph for a coherent source slice (all features, lib/bin targets; no proc-macro/build outputs/test cfg). Distinct Cargo target identities; usage_count counts static reference observations, usage_counts also reports physical source sites and macro-expanded observations. Concurrent source edits reload from a fresh slice, or fail without replacing CURRENT after three changed attempts. force_rebuild creates a fresh instance; fingerprint identifies contents. Ambiguous paths require target selectors such as app[lib]::helper / app[bin]::helper.
+
+### `call_graph` (full)
+
+Bounded recursive descent over outgoing call edges from `root`. Returns a tree of CallGraphNode { fn_qualified_name, crate_name, callees, truncated_at_cycle, truncated_at_depth }. `depth` defaults to 3 and is capped at 8 (deeper trees rarely fit usefully in a single response and may explode). `truncated_at_cycle = true` means the fn was already expanded earlier in the traversal — its callees are visible elsewhere in the tree. `truncated_at_depth = true` means depth ran out at this node and there were unvisited callees.
+
+### `calls_from` (full)
+
+Outgoing Call/TraitDispatch sites from a function body, with relation and category. FunctionReference, TypeRef, imports and other uses are excluded. Also returns all observed unresolved_calls of this lexical owner, with source ranges and reason (IndirectCallable, TargetOutsideGraph, Unresolved), independently of resolved-call pagination. No points-to analysis or implicit operator/desugaring completeness is promised. Closures attribute to the enclosing fn; nested fn and trait impl bodies have their own callers.
+
+### `channel_capacity_audit` (full)
+
+Phase 8: query-time AST-walk audit of every channel-construction call site in the workspace's local crates. Loads the workspace through rust-analyzer (~2-3s, dominates per-call cost), iterates every local module's source file, walks the syntax tree for `CallExpr` nodes, and resolves each call's path through `Semantics::resolve_path` so aliased imports such as `use tokio::sync::mpsc; mpsc::channel(N)` still match the canonical entry. Matches the hardcoded v1 path table: `tokio::sync::mpsc::channel` (bounded), `tokio::sync::mpsc::unbounded_channel`, `std::sync::mpsc::channel` (legacy unbounded — flag), `std::sync::mpsc::sync_channel` (bounded), `crossbeam_channel::bounded`, `crossbeam_channel::unbounded`, `flume::bounded`, `flume::unbounded`. Per finding: workspace-relative crate name, `kind` (one of the 8 labels above), `bounded` flag, `capacity` (Some(N) for a literal int arg with `_` separators allowed, None for a const / variable / arithmetic expression / unbounded constructor), file, byte span of the call expression, and enclosing fn (NodeId rendered as 64-char hex + qualified name when resolvable; null for calls in const initializers / closures-without-fn-parent). Filters: optional `crate_name` (qualified name; accepts a Crate or its root Module), `skip_test_fns` (default true — drops findings whose enclosing fn / module carries `#[cfg(test)]`). Sorted by (file, span). Use this to inventory channel construction across the workspace, enforce §12 'use bounded channels', and surface unbounded-channel call sites for review.
+
+### `clear_cache` (full)
+
+Clear corrupted cache files to fix 'Failed to open MetadataCache' errors. Clears metadata cache, tantivy index, and vector store. Pass include_hypergraph=true to ALSO wipe the persisted hypergraph snapshot at <data_dir>/graphs/<workspace_hash>/ — forces the next build_hypergraph call to do a full re-index. Pass dry_run=true to report the directories that would be removed without deleting them. The response lists exactly which directories were or would be cleared.
+
+- `include_hypergraph`: When true, also wipe the persisted hypergraph snapshot directory at <data_dir>/graphs/<workspace_hash>/. Defaults to false. Forces the next build_hypergraph call to do a full re-index.
+
+### `clear_runtime` (full)
+
+- `scope`: Cleanup scope for in-memory runtime caches and sync tracking. Defaults to all. Values: all, workspace, semantic_only, search_cache_only, sync_tracking_only. This does not stop the background sync task; process shutdown cancels tasks through ServerRuntime.
+- `workspace`: Optional workspace path. With scope=workspace this is required; with semantic_only/search_cache_only/sync_tracking_only it limits cleanup to one workspace.
+
+### `crate_dependency_metric` (full)
+
+Per-local-crate Robert Martin instability metric plus an abstractness ratio. `efferent` (Ce) = distinct outgoing producer crates; `afferent` (Ca) = distinct incoming consumer crates; `instability = Ce / (Ce + Ca)` (0 = max stable, 1 = max unstable). `abstractness = (traits + pub_type_aliases) / total_items`. Both metrics are NaN-guarded — degenerate counts return 0.0. `crate_id` is rendered as a 64-char hex string. Single-number health metric for refactor decisions. Optional knobs: `sort_by` accepts `instability`, `item_count`, `afferent`, `efferent`, `abstractness` (all descending; unknown values produce an `invalid_params` error); `top_n` caps returned rows after sorting (default: all rows).
+
+- `sort_by`: Optional sort key applied before `top_n` slicing. One of `instability`, `item_count`, `afferent`, `efferent`, `abstractness` (all descending). Unknown values produce an `invalid_params` error.
+
+### `crate_skeleton` (full)
+
+Write stripped Rust skeleton files under `<directory>/.skeleton/`, mirroring the workspace source layout and adding aggregate `<package>.rs` files that concatenate each package's skeleton sources. Uses the persisted hypergraph snapshot to select local crate items, slices current source files, strips function bodies and value initializers, and writes parseable facade files for codebase context. Requires build_hypergraph to have created a snapshot first.
+
+### `dead_pub_in_crate` (full)
+
+- `krate`: Qualified name of the local crate to scan (e.g. `my_crate`). Items declared `pub` with no cross-crate consumers are returned as candidates for downgrading to `pub(crate)`.
+
+### `derive_audit` (full)
+
+Phase 8: query-time audit of every pure-`pub` local Struct / Enum / Union that is missing one or more required derive macros. Pure read-side query on the v11 snapshot's `node.attributes` (Phase 1 populated at build time) plus the declaring `Binding`'s visibility — no AST walk, no fresh RA load. Filters: optional `crate_name` (qualified name; accepts a Crate or its root Module), optional `item_kind` (list — any subset of ["Struct", "Enum", "Union"]; default all three), `pub_only` (default true — only audits the public surface per §8 'Debug almost always'), and `skip_test_items` (default true — drops items whose qualified name contains `::tests::`). `required_derives` is mandatory: a non-empty list (e.g. ["Debug"] or ["Debug", "Clone", "PartialEq"]). The derive parser strips path qualifiers — `serde::Serialize` and `::std::fmt::Debug` both match `Serialize` / `Debug` in `required_derives`. Each finding carries target NodeId (64-char hex), qualified_name, item_kind, visibility, file, byte span, the item's `current_derives`, and the `missing_derives` (set difference). Sorted by (file, span). Use this to enforce §8 standard-derive coverage.
+
+### `export_graph` (full)
+
+Lossless machine-readable export of an immutable HIR graph. Omit table for metadata, provenance, coverage, units and graph_id; then page all listed canonical tables with that graph_id and next_cursor. Includes typed usages, namespace bindings, semantic containment and explicit unresolved calls; preserves physical/expanded sites and Cargo target context. No codemap caps. Changed CURRENT is an error, never mixed pages. For large offline exports use the rmc-graph graph_export example (JSONL).
+
+### `fn_body_audit` (full)
+
+Phase 8: query-time AST-walk audit of every fn body in the workspace's local crates against eight built-in pattern matchers covering rust-guidelines §3, §9, §12, §19, §22. Loads the workspace through rust-analyzer (~2-3s, dominates per-call cost), iterates every local module's source file, walks each `fn`'s body, and emits one finding per pattern hit. Patterns: 1) `unwrap` — any `MethodCallExpr` named `unwrap` (§9 'Avoid `unwrap()` in production paths'); 2) `expect` — same but `expect` (§9); 3) `panic_macros` — `panic!` / `unreachable!` / `todo!` / `unimplemented!` invocations (§9 'Use `panic!` for bugs only'); 4) `unwrap_unchecked` — `unwrap_unchecked` / `unwrap_err_unchecked` (§19); 5) `transmute` — `CallExpr` resolving to `std::mem::transmute` or `core::mem::transmute` via `Semantics::resolve_path` (§19); 6) `await_in_guard_scope` — `.await` inside a block where a preceding `LetStmt`'s initializer or type contains a guard hint (`MutexGuard`, `RwLockReadGuard`, `RwLockWriteGuard`, bare `Guard`, `Ref<` / `RefMut<`, or `.lock()` / `.read()` / `.write()` call) (§12 'Never hold a lock across `.await`'); 7) `self_recursion` — call resolving (via `Semantics::resolve_path` for `CallExpr` and `Semantics::resolve_method_call` for `MethodCallExpr`) to the enclosing fn's canonical path (§22 'No recursion in critical paths'); 8) `unbounded_loop` — bare `loop {}` keyword form whose body has no `BreakExpr` / `ReturnExpr` / `?` `TryExpr` at any depth (§22 'Give loops clear upper bounds'). Per finding: enclosing fn (NodeId hex + qualified name when resolvable), pattern label, workspace-relative file, byte span, and a 1-3 line trimmed `context` snippet. Filters: optional `crate_name` (Crate / root Module qualified name), `patterns` (subset of the 8 labels — empty/null defaults to all 8), `skip_test_fns` (default true — drops findings inside `#[cfg(test)]` modules / fns). Sorted by `(file, span, pattern)`. Heuristic notes: `await_in_guard_scope` is a review trigger and accepts false positives (string-match on let-stmt text); `unbounded_loop` will flag legitimate event loops — disable via `patterns` if needed; `unwrap` matches any method named `unwrap`, not just `Result::unwrap` / `Option::unwrap`. Use this to enforce body-level guideline coverage. Requires `build_hypergraph` to have run (snapshot needed for enclosing-fn NodeId lookup).
+
+- `patterns`: Patterns to check. Default: all 8 built-ins. Available: "unwrap", "expect", "panic_macros", "unwrap_unchecked", "transmute", "await_in_guard_scope", "self_recursion", "unbounded_loop".
+
+### `forbidden_dependency_check` (full)
+
+Architectural-rule check: pure filter over crate_edges. Each rule has glob-style `consumer` and `producer` patterns (with `*` wildcards) matched against crate names, plus optional `consumer_kinds` (defaults to [`lib`, `bin`]), `except` (consumer-side override), `severity`, and `message`. Returns one violation per (rule × matching edge), each with sample_symbol/unique_symbols/total_refs for the offending edge. Same caveat as crate_edges: unresolved indirect calls such as external dyn-trait dispatch or generic Fn calls remain blind spots.
+
+### `function_signature` (full)
+
+Phase 5 (v9): return the recorded FunctionSignature for a function (free fn, inherent assoc fn, trait declaration fn). Carries is_async, self_param (Owned/Ref/RefMut, or null for free fns), params (name + stringified type + by_ref + mutability), return_type, and generic type parameters with their declaration-site trait bounds. Type strings come from RA's HirDisplay rendered against the function's owning crate; anonymous lifetimes ('_) are suppressed by default. Allocator and hasher type parameters (`, Global>`, `, RandomState>`, `, BuildHasherDefault<...>>`) and `LazyLock`/`OnceLock` init-fn pointer parameters are stripped from rendered types for readability. Returns `signature: null` when the target isn't a fn or extraction skipped it. Note: trait_bounds reflects the parameter's declaration-site bounds only — where-clause bounds added later are NOT included (RA limitation).
+
+### `functions_with_filter` (full)
+
+Phase 5 (v9): every local function in the named crate whose recorded FunctionSignature matches every Some field of the filter. Substring matches (`has_param_type`, `returns_type_pattern`) are case-sensitive against HirDisplay strings. `self_kind` accepts "none" | "owned" | "ref" | "ref_mut" — "none" matches free fns and assoc fns without self. Allocator and hasher type parameters (`, Global>`, `, RandomState>`, `, BuildHasherDefault<...>>`) and `LazyLock`/`OnceLock` init-fn pointer parameters are stripped from rendered types for readability (same trim as `function_signature`). Sorted by qualified name. Trait-impl method bodies are NOT included (mirrors the impls.rs exclusion). Pagination/summary knobs: `limit` (default 50) caps returned matches, `offset` (default 0) skips matches, and `summary` (default false) drops the per-match `signature` payload (returns just `target`/`qualified_name`) — useful when the full payload exceeds the MCP token budget. The response always carries `total_match_count` (unfiltered total before slicing); compare to `offset + match_count` to detect that more pages exist.
+
+- `limit`: Optional cap on returned matches after slicing. Default: 50. Use together with `offset` to paginate. Compare `total_match_count` to `limit + offset` to detect more pages.
+
+### `get_similar_code` (full)
+
+- `embedding_profile`: Optional embedding profile for vector search. Default: "local-cpu-small". One of: "local-gpu-small", "local-cpu-small", "openrouter-qwen3-8b", "local-qwen3-4b", "local-qwen3-8b".
+
+### `health_check` (full)
+
+- `embedding_profile`: Optional embedding profile (built-in name or one from embedding_profiles.toml). The BM25 index, vector store, and collection name are all keyed by the embedder identity, so this must match the profile the directory was indexed with. Default: local-cpu-small.
+
+### `index_codebase` (full)
+
+- `embedding_profile`: Optional embedding profile. Preferred over `model` when both are set. Default when omitted: "local-cpu-small" (BGESmallENV15Q CPU). Use "local-gpu-small", "local-qwen3-4b", or "local-qwen3-8b" to explicitly opt into local CUDA; "openrouter-qwen3-8b" uses the remote API profile.
+- `model`: Optional legacy local Qwen3/CUDA model variant. One of: "qwen3-0.6b" (1024-dim), "qwen3-4b" (2560-dim), "qwen3-8b" (4096-dim). Picking a variant different from an existing index returns a version-mismatch error pointing to clear_cache.
+- `repair_coverage`: Repair the `stale_skips` reported by health_check: files the metadata cache calls indexed while the vector store holds no vectors for them. Such files are skipped by every ordinary run, so they never come back on their own. This forgets their cache entries and re-embeds exactly those, leaving the rest of the index untouched — minutes, not the hour-plus of force_reindex. Ignored when force_reindex is set. Default: false.
+
+### `items_with_attribute` (full)
+
+Find every Item in the named crate whose attribute list has at least one entry matching `attribute_pattern`. Bare attribute paths such as `derive`, `must_use`, and `cfg` match `#[derive(...)]` / `#[must_use]`; wrapped prefix forms like `#[derive(` still work. Doc-comment patterns match against the **body** of a `///` line, so `SAFETY` matches `/// SAFETY: ...`. Anchoring avoids false positives where the pattern text appears mid-attribute — e.g. searching `must_use` no longer matches `#[tool(description = "...#[must_use]...")]` whose body merely mentions it. Each result row carries `match_location: "attr"` or `"doc"` so callers can filter visually. Empty pattern returns no results.
+
+- `attribute_pattern`: Attribute/doc pattern to match. Bare attribute paths such as `derive`, `must_use`, and `cfg` match `#[derive(...)]` / `#[must_use]`; wrapped forms like `#[derive(` and doc bodies like `SAFETY:` are also accepted.
+
+### `missing_docs_audit` (full)
+
+Phase 8: query-time audit of every pure-`pub` local Item that carries no `///` doc-comment in its extracted attributes. Pure read-side query on the v11 snapshot's `node.attributes` (populated at build time) plus the declaring `Binding`'s visibility — no AST walk, no fresh RA load. Filters: optional `crate_name` (qualified name; accepts a Crate or its root Module), optional `item_kind` (list — defaults to all 'documentable' kinds: Function, Struct, Enum, Union, Trait, TypeAlias, Const, Static, Method; excludes EnumVariant / AssocConst / AssocType which rarely carry standalone docs), and `skip_test_items` (default true — drops items whose qualified name contains `::tests::`). Only pure `pub` Items are flagged; `pub(crate)` / `pub(in path)` / private are skipped per §10 ('pub(crate) is internal API'). Each finding carries target NodeId (64-char hex), qualified_name, item_kind, visibility (always `"pub"`), file, and byte span. Sorted by (file, span). Use this to find public items missing rustdoc and to enforce §16 documentation discipline.
+
+- `item_kind`: Optional list of item kinds to audit (e.g. ["Function", "Struct", "Enum", "Trait", "TypeAlias", "Const", "Static"]). Default: all 'documentable' kinds (Function, Struct, Enum, Union, Trait, TypeAlias, Const, Static, Method) — excludes EnumVariant, AssocConst, AssocType which rarely carry standalone docs.
+
+### `mut_static_audit` (full)
+
+Phase 7 Path B (v10): type-aware audit of every local `static` item that matches a known global-mutable-state pattern. Reads the static's HIR type via HirDisplay (no source-text regex) and classifies against `static mut`, `LazyLock<...>`, `OnceLock<...>`, `OnceCell<...>`. A single static matching multiple patterns produces one finding per pattern. Each finding carries item NodeId (rendered as a 64-char hex string), qualified_name, matched_pattern, type_string (for human inspection), file, and byte span. The `type_string` is post-processed via the same HirDisplay trim as `function_signature` — e.g. `LazyLock<Mutex<Foo>, fn() -> Mutex<Foo>>` becomes `LazyLock<Mutex<Foo>>` (init-fn pointer dropped). Sorted by (qualified_name, matched_pattern). Limitation: the `lazy_static!` macro is NOT detected — its expansion produces a generated wrapper type whose name doesn't contain `LazyLock`. Use `items_with_attribute` or grep to cover that case. Use this to find hidden singleton config / auth / clocks / RNGs and to enforce 'avoid global mutable state' guidelines.
+
+### `overlaps` (full)
+
+- `scope`: Optional scope: `all` (default, current behavior), `local` (lib/bin targets only), or `local_no_vendor` (lib/bin targets excluding source under vendor/)
+
+### `pub_use_pub_type_audit` (full)
+
+Heuristic audit: every `pub type` alias in the named crate whose owning module also carries a `pub use ... as <alias_name>` (or `pub use ::<alias_name>`) binding. Indicates the alias may be acting as a re-export disguised as a `pub type` declaration. The model does NOT record what an alias's RHS resolves to, so this query cannot confirm the `pub use` and `pub type` point at the same target — verify with `find_definition` before acting.
+
+### `recursion_check` (full)
+
+Phase 8: pure read-side audit listing every fn participating in a recursion cycle (self-recursion or mutual recursion). Walks the Layer 10 call graph data from `signatures_by_target` (every fn) + `usages_by_consumer_function` (caller fn → outgoing call sites), running a bounded DFS up to `max_cycle_length` from each fn. Cycles are canonicalized (rotated so the lowest-id NodeId comes first) so the same cycle viewed from different starting nodes counts once. Filters: optional `crate_name` (qualified name; accepts a Crate or its root Module — a cycle is included if at least one of its members is in the requested crate, which is a deliberately looser filter than 'all members in crate'); `max_cycle_length` defaults 5 and is clamped to [1, 12]. Each cycle reports `fns` (qualified names in cycle order, lowest-id first), `cycle_length`, `direct_recursion` (true iff length == 1), and `starting_node_id` (64-char hex of the lowest-id member). Sorted by `(cycle_length asc, qualified_name)`. Use this to enforce §22 'no recursion in critical paths'.
+
+### `search` (full)
+
+- `embedding_profile`: Optional embedding profile for vector search. Default: "local-cpu-small". One of: "local-gpu-small", "local-cpu-small", "openrouter-qwen3-8b", "local-qwen3-4b", "local-qwen3-8b".
+
+### `semantic_overlaps` (full)
+
+Workspace-wide semantic-overlap audit. Enumerates Items (optionally scoped to a crate / item_kind), embeds each one's source, and builds a similarity graph above `threshold` (defaults to the embedding model's tuned cutoff — 0.80 for local-cpu-small, 0.85 for Qwen3 profiles), returning either deduplicated pairs (output_mode="pairs") or single-linkage clusters of transitively-similar items (output_mode="clusters", default). Self-matches and cross-test noise are filtered (skip_test_chunks default true). Pagination/output controls: `max_pairs` caps returned pairs in pairs mode or total emitted cluster members in clusters mode after the scan; it is not a work cap. `offset` skips pairs/clusters, and `summary=true` omits per-member file/span payloads. The response carries `total_pair_count` and `total_cluster_count` before pagination. v1.1: per-Item embedding cache + in-memory cosine — first scan pays the full embedding cost; subsequent scans on unchanged code are nearly free (cache lives in the snapshot's LMDB env at the `embeddings_by_target` sub-DB; `build_hypergraph --force_rebuild` clears it). Use this for offline duplicate-detection / refactor planning. NOTE: requires `build_hypergraph` to have been called for the workspace; the vector store / `index_codebase` is no longer required for this tool. Latency is seconds-to-minutes on first run, sub-second on cache-warm reruns.
+
+- `embedding_profile`: Embedding profile to embed items with (built-in name or a profile from embedding_profiles.toml). Selects the model and the similarity scale `threshold` is interpreted on; switching profiles re-embeds via the per-Item cache. Default: local-cpu-small. Use local-gpu-small or another local-qwen3 profile to explicitly opt into local CUDA.
+- `max_cluster_size`: Drop clusters whose member count exceeds this cap (single-linkage chaining produces large noisy clusters; default 15 trims them while keeping high-signal pair/trio clusters). Set to 0 to disable.
+- `max_pairs`: Output cap only: cap returned pairs in pairs mode, or total emitted cluster members in clusters mode. Does not reduce the scan's embedding/scoring work. Default 50.
+- `offset`: Optional offset into the sorted result list. In pairs mode this skips pairs; in clusters mode this skips clusters before the member cap is applied. Default 0.
+- `threshold`: Minimum cosine similarity (0.0-1.0). Omit to use the embedding model's tuned default cutoff (0.80 for the default local-cpu-small profile, 0.85 for Qwen3 profiles). Cosine-similarity scales are model-specific, so an explicit value is interpreted relative to the active model: drop ~0.05 for crate-scoped scans where chaining is less of a problem; raise to 0.90+ for very strict "definitely duplicate" signal.
+
+### `similar_to_item` (full)
+
+Find semantic neighbors of a hypergraph Item using vector embeddings. Resolves `target` (qualified name) via the persisted hypergraph, reads its source from the file at the recorded byte span, then runs vector_only_search using that source as the query. Returns ranked matches above `threshold` (default 0.0), capped at `limit` (default 10), optionally filtered by `item_kind` (case-insensitive match against the chunk's symbol_kind). Self-match (the seed's own chunk, detected by file path + line-range overlap with the seed's byte span) is dropped automatically. Useful for finding "what looks like X?" — e.g. duplicate error types, parser variants, or builder patterns. NOTE: requires both `build_hypergraph` AND `index_codebase` to have been called for the workspace.
+
+- `embedding_profile`: Embedding profile the codebase was indexed with (built-in name or a profile from embedding_profiles.toml). Must match the profile passed to `index_codebase`, since this tool reads that profile's vector index. Default: local-cpu-small.
+- `item_kind`: Restrict results to items of this kind, matching the chunk's symbol_kind ("Function", "Struct", "Enum", "Trait", etc.). Case-insensitive. Default: no filter.
+
+### `unsafe_audit` (full)
+
+Phase 6: query-time audit of every `unsafe { ... }` block in the workspace's local crates. Walks each `.rs` file's syntax tree (no semantic analysis beyond enclosing-fn lookup), returning per-block: workspace-relative file path, byte span of the unsafe expression (curlies included), source line count, enclosing function (NodeId rendered as a 64-char hex string + qualified name when resolvable, null for unsafe blocks in const initializers / trait bounds / closures-without-fn-parent), and a `has_safety_comment` heuristic flag (true when `SAFETY` appears as a substring in any of the 5 source lines preceding the `unsafe` keyword). Live computation; nothing cached — per-invocation cost is dominated by the workspace load (~2-3s). Sorted by (file, span). Use this to find unsafe blocks missing `// SAFETY:` comments, audit unsafe-block size distribution, or build an unsafe-code inventory for safety-critical review.
+
+### `who_calls` (full)
+
+Call/TraitDispatch sites to the target from function bodies. Excludes function values, types, imports and other uses. Concrete trait calls retain the known implementation; generic/dyn calls target the trait contract without a runtime implementation claim. Includes relation, category and source site. Closures attribute to the enclosing fn; nested fn and trait impl bodies have their own callers. Use who_uses for all resolved references.
+
+### `workspace_stats` (full)
+
+Workspace-wide counters: nodes by kind, items by ItemKind, bindings by BindingKind, declared-binding visibility breakdown, and pub_crate/total_items encapsulation ratio. In `visibility`, `module_private` is the canonical bucket for declarations visible only inside their declaring module; `pub_self` and `private` are retained compatibility aliases/legacy buckets and are explained in `visibility_notes`; `restricted_to` is for broader module-subtree restrictions such as `pub(super)` / `pub(in path)`.
+
+### `mod_mv`, `file_mv`, `item_mv`: checked transfer plans
+
+`mod_mv` and `file_mv` accept `directory` (absolute Cargo workspace), `moves`
+(an array of `{source, destination}`), `apply` and `show_edits`. Filesystem paths
+are absolute and confined to `directory`. `mod_mv` also accepts a Rust module
+path as a source, e.g. `base::commands::tests`, to extract an inline module and
+move it to the destination file. A preview writes nothing. The response extends
+`changed`/`written` with `resources` (create/delete/replace), physical `moves`,
+and `notes`. `show_edits` includes text and UTF-8 resource contents; binary
+resources are reported by size.
+
+Module transfers preserve declaration visibility, docs and attributes, create
+missing parents, move child directories and rewrite workspace paths including
+grouped imports and paths in macro token streams. `#[path]` declarations select
+the actual source file; their declared descendants travel with it without
+moving unrelated siblings. Inline extraction keeps `#[cfg(test)]` on the new
+`mod` declaration. These module reference rules are syntactic, inherited from
+the previous module mover; Cargo and tests remain the correctness oracle.
+`strings=false` reports Rust path-string suggestions instead of applying them.
+A `CROSS-CRATE` note reports back references, possible dependency cycles and
+missing dependency manifests. The caller owns Cargo dependency edits.
+
+A single `mod_mv` pair `old/src/path/tree/mod.rs -> new/src/lib.rs`
+extracts the entire directory into another library's root. The existing
+`lib.rs` is retained, rewritten in its original scope, then merged with the
+rewritten incoming module; children become root modules. Mutually dependent
+children require no leaf ordering. Includes, assets, empty directories and
+incoming links travel with the same checked plan. `use old::path::tree` keeps
+its binding as `use new as tree`; grouped imports and re-exports follow it.
+Restrictions inside the tree are rebased; restrictions escaping the tree are
+refused. A `crate_root_merge` note identifies the merge; Cargo edges and possible
+cycles remain advisory `CROSS-CRATE` notes, with manifests owned by the caller.
+For root extraction, `dependency_cycle_path` also follows existing local Cargo
+edges, including inherited workspace paths and target tables, to show a cycle
+closed by a required edge. Optional/dev/target edges are conservative risks.
+
+Root extraction currently requires a public source declaration without
+attributes other than `#[path]`, a conventional `mod.rs` source, and an existing
+`src/lib.rs` in a different crate. Source inner documentation joins the new
+crate docs; other source inner attributes need explicit placement and are
+refused. Names bound by both roots (including imports), occupied child paths,
+opaque item macros and glob imports at either root are refused before writing.
+Name checks conservatively combine Rust namespaces; compiler checks are still
+required. Declared descendants outside the source directory are refused.
+Ordinary module transfers keep their existing declaration/attribute contract.
+
+`file_mv` handles batches of files/directories, co-moved links, `include_*`,
+`#[path]`, `CARGO_MANIFEST_DIR` expressions, static Python pathlib parents and
+inbound Markdown links. Already moved pairs (old absent, new present) repair
+paths in place. `strict` defaults to true and refuses unresolved paths before
+writing; `skip_manifests=true` leaves Cargo.toml edits to a Cargo-aware client.
+After a resource transfer with `skip_manifests`, cached analysis is invalidated
+without immediately running Cargo metadata: the client must finish its manifest
+plan before the next semantic request, which loads the completed graph.
+Symlinks, occupied destinations, overlapping/chained pairs and stale source
+bytes are refused. The shared apply uses the existing workspace/file lock
+anchors, checked originals, exclusive staging and recoverable rollback, with
+the same structured `ApplyFailure`. Explicit resource paths are staged in Git (including ignored destinations)
+without staging unrelated modifications. Directory membership is checked
+before publication, and empty descendants are preserved. Analysis is reloaded after resource changes.
+An applied-but-failed Git/analysis step must be inspected, never replayed.
+
+`item_mv` is an alias of the semantic `move_item`, with the same Rust-path
+parameters and apply. The server calls no legacy mover executable.
+
+For agent refactoring, these MCP operations are the default entry points.
+The supported thin CLI is `tools/refactor/ra_move/mcp_move.py` in the client
+checkout: `mod_mv OLD NEW [OLD NEW ...] --root /abs/workspace [--target TRIPLE]
+[--apply]`, with the same shape for `file_mv`. For `item_mv`, OLD and NEW are
+the Rust item and destination module paths. Relative filesystem CLI paths are
+resolved from `--root`; direct MCP calls require absolute paths. The CLI emits
+JSON, previews by default, checks advertised transfer/target support before
+calling an older daemon, and never starts a separate RA. The legacy mover
+executables remain until the separately planned post-rollout retirement.
+
+Preview/apply recomputes a plan from the current tree, rather than replaying a
+saved `WorkspaceEdit`; no immutable plan token is offered. Inline extraction
+uses `mod_mv`; other IDE assists still require the specific legacy assist or
+an editor. Semantic item moves retain intra-crate impl blocks and reject
+relative item visibility that would change meaning. Syntactic module rules
+do not establish identity for every same-spelled reference. Inspect notes and
+remaining paths, compile affected consumers and Cargo targets, and check
+intra-doc links separately. Full crate rename/relocation stays with the
+Cargo-aware `ra_crate_mv.py` client; its manifest/directory/lock orchestration
+is part of that supported workflow, not a missing daemon operation.

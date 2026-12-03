@@ -7,6 +7,21 @@ edition = "2024"
 # CPU embeddings by default; opt into GPU with `--features cuda` (requires nvcc/CUDA toolkit).
 default = []
 cuda = ["rmc-engine/embeddings-cuda", "rmc-indexing/cuda"]
+migraphx = ["rmc-engine/embeddings-migraphx", "rmc-indexing/migraphx"]
+directml = ["rmc-engine/embeddings-directml", "rmc-indexing/directml"]
+# Same switch as on the binary: when the global allocator is mimalloc,
+# returning memory must go through `mi_collect`, not glibc `malloc_trim`
+# (that would trim a foreign, nearly empty heap and look like a broken switch).
+#
+# `mimalloc` itself is here only for this crate's own test binary, which must
+# run under the allocator it is built for (see the `#[global_allocator]` in
+# `lib.rs`); the shipped binary sets its own.
+mimalloc = ["dep:libmimalloc-sys", "dep:mimalloc"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The staleness check's watcher reads the inotify fd in the query itself
+# (`semantic/tree_watch.rs`); `notify`'s reader thread would race the query.
+inotify = { version = "0.11", default-features = false }
 
 [dependencies]
 # In-workspace dependencies
@@ -18,6 +33,8 @@ rmc-indexing = { path = "../rmc-indexing" }
 # MCP and async runtime
 rmcp  = { workspace = true }
 tokio = { workspace = true }
+# `FutureExt::catch_unwind`: the tool-call and sync-loop panic boundaries.
+futures = { workspace = true }
 
 # Search and indexing
 tantivy = { workspace = true }
@@ -29,8 +46,15 @@ serde_json = { workspace = true }
 # Logging
 tracing = { workspace = true }
 
+# Unique, exclusively created sibling staging and rollback files.
+tempfile = "3"
+
 # Error handling
 anyhow = { workspace = true }
+syn = { version = "2", features = ["full", "extra-traits", "visit", "parsing", "printing"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+walkdir = { workspace = true }
+toml = { workspace = true }
 
 # Cross-platform config/data directories
 directories = { workspace = true }
@@ -47,7 +71,42 @@ ra_ap_ide_db        = { workspace = true }
 "ra_ap_load-cargo"  = { workspace = true }
 ra_ap_project_model = { workspace = true }
 ra_ap_vfs           = { workspace = true }
+# The file loader a reload in place re-reads the workspace's entries with
+# (`semantic::reload_in_place`), as a load does; and its channel.
+"ra_ap_vfs-notify"  = { workspace = true }
+crossbeam-channel   = "0.5.15"
+ra_ap_intern       = { workspace = true }
+# The lexer the word index reads code words with (`semantic::word_index`).
+ra_ap_parser        = { workspace = true }
+# The parser a refresh tells a file's surface from its fn bodies with
+# (`semantic::surface`); a dependency of `ra_ap_ide` already.
+ra_ap_syntax        = { workspace = true }
+# Types, traits and impls for a `Type::method` path the symbol index cannot
+# resolve (`semantic::position::assoc_item_navs`); `Semantics` for the census
+# probe (`semantic::use_census`). A dependency of `ra_ap_ide` already.
+ra_ap_hir           = { workspace = true }
+# The `Arc` rust-analyzer's database inputs are built with (a source root set
+# when a refresh patches an added file in); the lockfile's version.
+triomphe = { version = "0.1.14", default-features = false, features = ["std"] }
+# Not used for its trees (those come through `ra_ap_syntax`): named here to turn
+# on `tree-arena` for every rowan in the build (the patched fork, see the
+# workspace manifest), and for its `tree_arena` residency report.
+rowan = { version = "=0.18.0-alpha.2", features = ["tree-arena"] }
+
+# Returning free memory to the kernel: `malloc_trim` on glibc builds; and
+# `mallinfo2`, which says how much of the heap is in use and how much is free.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
+# The same return, but when the allocator is replaced by mimalloc; see the `mimalloc` feature.
+[dependencies.libmimalloc-sys]
+version = "0.1"
+optional = true
+
+[dependencies.mimalloc]
+version = "0.1"
+optional = true
 
 [dev-dependencies]
-ra_ap_syntax = { workspace = true }
-tempfile = "3"
+# `heap_size::DefMapCensus`, for the def map composition probe.
+ra_ap_hir_def = { workspace = true }

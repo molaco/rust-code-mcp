@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use ra_ap_ide::{
-    AnalysisHost, FilePosition, FileSystemEdit, Query, RenameConfig, SourceChange,
+    Analysis, FilePosition, Query, RenameConfig, SourceChange,
 };
 use ra_ap_vfs::Vfs;
 
 use super::position;
+pub(crate) mod plan;
 
 /// A single text edit to apply to a file
 #[derive(Debug, Clone)]
@@ -36,62 +37,72 @@ impl std::fmt::Display for RenameEdit {
     }
 }
 
-/// A file move/create as part of a rename (e.g. renaming a module renames a file)
-#[derive(Debug, Clone)]
-pub(crate) struct RenameFileMove {
-    pub from: PathBuf,
-    pub to_anchor: PathBuf,
-    pub to_path: String,
-}
-
-impl std::fmt::Display for RenameFileMove {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "move: {} → (anchor: {}) {}",
-            self.from.display(),
-            self.to_anchor.display(),
-            self.to_path,
-        )
-    }
-}
-
 /// Preview of a rename operation
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RenamePreview {
     pub edits: Vec<RenameEdit>,
-    pub file_moves: Vec<RenameFileMove>,
+    pub plan: super::mover::MoveEdit,
 }
 
 /// Rename the symbol at the given symbol-name. Returns a preview without touching disk.
 ///
 /// Resolves the symbol by name first; fails if multiple symbols match (ambiguous rename
 /// is dangerous). Use rename_by_position to disambiguate.
+///
+/// # Which declarations a name has: `find_definition`'s answer
+///
+/// The declarations are found exactly as `find_definition` with `exact=true`
+/// finds them ([`position::symbol_search_within`]): the index's full-name
+/// query, a `Type::method` / `Trait::method` path through the type, and the
+/// fields the index does not carry, from the word index's candidate files.
+/// Before (plan item `no-brute-sweeps`, 2026-11-27) this was a *fuzzy* index
+/// query cut at 50 and filtered for the name afterwards, which
+///
+/// - answered "No exact match" for a name declared in the project whenever
+///   fifty longer names holding its letters sorted ahead of it — the crowding
+///   `position::index_navs` describes (`spawn` behind fifty test functions);
+/// - never matched a path (`App::new`, `crate_a::Widget`): the whole path was
+///   compared with the leaf name;
+/// - never found a field: the index does not carry fields, so renaming one by
+///   name answered "No symbol found", the words a misspelling gets.
+///
+/// # Cost
+///
+/// That of `find_definition`: index lookups, plus — for a name the index has
+/// no full match of, or that may also be a field — lexing the files the word
+/// index has the name in and a `find_all_refs` per not-yet-covered occurrence
+/// there, bounded by `budget`. No other file is read. An answer the budget cut
+/// is refused rather than renamed on: which declarations exist is exactly
+/// what it could not finish saying.
 pub(crate) fn rename_by_name(
-    host: &AnalysisHost,
+    analysis: &Analysis,
+    db: &ra_ap_ide::RootDatabase,
     vfs: &Vfs,
+    words: &super::word_index::WordIndex,
     symbol_name: &str,
     new_name: &str,
+    budget: position::SweepBudget,
 ) -> Result<RenamePreview> {
-    let analysis = host.analysis();
-
-    let query = Query::new(symbol_name.to_string());
-    let symbols = analysis
-        .symbol_search(query, 50)
-        .context("symbol_search query failed")?;
-
-    if symbols.is_empty() {
-        anyhow::bail!("No symbol found matching '{}'", symbol_name);
+    let found =
+        position::symbol_search_within(analysis, db, vfs, words, symbol_name, 50, true, budget)?;
+    if let Some(why) = &found.incomplete {
+        anyhow::bail!(
+            "Cannot tell which declarations '{symbol_name}' has: {why}. Pass file_path, line, \
+             and column of the one to rename."
+        );
     }
+    let leaf = symbol_name.rsplit("::").next().unwrap_or(symbol_name);
 
-    // Filter to exact name matches to avoid renaming a substring match
-    let exact: Vec<_> = symbols
-        .iter()
-        .filter(|s| s.name.as_str() == symbol_name)
-        .collect();
-
-    let target = match exact.as_slice() {
+    let target = match found.locations.as_slice() {
         [] => {
+            // Fuzzy candidates are listed from the index alone — no sweep, no
+            // reference search: a hint, not an answer.
+            let symbols = analysis
+                .symbol_search(Query::new(symbol_name.to_string()), 50)
+                .context("symbol_search query failed")?;
+            if symbols.is_empty() {
+                anyhow::bail!("No symbol found matching '{}'", symbol_name);
+            }
             let fuzzy: Vec<_> = symbols.iter().collect();
             let locs = format_nav_candidates(vfs, &analysis, &fuzzy);
             anyhow::bail!(
@@ -101,9 +112,19 @@ pub(crate) fn rename_by_name(
                 locs
             )
         }
-        [single] => *single,
+        [single] => single,
         multiple => {
-            let locs = format_nav_candidates(vfs, &analysis, multiple);
+            let locs = multiple
+                .iter()
+                .map(|location| {
+                    let path = location.file_path.display();
+                    let (line, column) = (location.line, location.column);
+                    format!(
+                        "  - {path}:{line}:{column} ({leaf}) - rerun with file_path=\"{path}\", line={line}, column={column}"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
             anyhow::bail!(
                 "Ambiguous symbol '{}': {} exact matches.\n{}",
                 symbol_name,
@@ -113,13 +134,23 @@ pub(crate) fn rename_by_name(
         }
     };
 
-    let offset = target.focus_range.unwrap_or(target.full_range).start();
-    let position = FilePosition {
-        file_id: target.file_id,
-        offset,
+    // One character into the identifier, not at its first byte: a field asked
+    // at its first character answers nothing in rust-analyzer (see
+    // `position::collect_by_token_scan`). Single-character names have no inside.
+    let column = if leaf.chars().count() > 1 {
+        target.column + leaf.chars().next().unwrap().len_utf8() as u32
+    } else {
+        target.column
     };
-
-    rename_at_file_position(vfs, &analysis, position, new_name)
+    rename_by_position(
+        analysis,
+        vfs,
+        &target.file_path,
+        target.line,
+        column,
+        leaf,
+        new_name,
+    )
 }
 
 fn nav_position(
@@ -166,7 +197,7 @@ fn format_nav_candidate(
 
 /// Rename the symbol at a concrete file position. Returns a preview without touching disk.
 pub(crate) fn rename_by_position(
-    host: &AnalysisHost,
+    analysis: &Analysis,
     vfs: &Vfs,
     file_path: &Path,
     line: u32,
@@ -174,7 +205,6 @@ pub(crate) fn rename_by_position(
     expected_symbol_name: &str,
     new_name: &str,
 ) -> Result<RenamePreview> {
-    let analysis = host.analysis();
     let position = position::file_position(&analysis, vfs, file_path, line, column)?;
 
     verify_expected_symbol_at_position(&analysis, position, expected_symbol_name)
@@ -234,7 +264,7 @@ fn verify_expected_symbol_at_position(
     let token = identifier_at_offset(&text, offset)
         .ok_or_else(|| anyhow::anyhow!("position is not on an identifier token"))?;
 
-    if token != expected {
+    if token.trim_start_matches("r#") != expected.trim_start_matches("r#") {
         anyhow::bail!("position is on '{}', not '{}'", token, expected);
     }
 
@@ -242,32 +272,13 @@ fn verify_expected_symbol_at_position(
 }
 
 fn identifier_at_offset(text: &str, offset: usize) -> Option<&str> {
-    let bytes = text.as_bytes();
-    let probe = if offset < bytes.len() {
-        offset
-    } else {
-        offset.checked_sub(1)?
-    };
-
-    if !is_rust_ident_byte(bytes.get(probe).copied()?) {
-        return None;
-    }
-
-    let mut start = probe;
-    while start > 0 && is_rust_ident_byte(bytes[start - 1]) {
-        start -= 1;
-    }
-
-    let mut end = probe + 1;
-    while end < bytes.len() && is_rust_ident_byte(bytes[end]) {
-        end += 1;
-    }
-
-    text.get(start..end)
-}
-
-fn is_rust_ident_byte(byte: u8) -> bool {
-    byte == b'_' || byte.is_ascii_alphanumeric()
+    if !text.is_char_boundary(offset) { return None; }
+    let parse = ra_ap_syntax::SourceFile::parse(text, ra_ap_ide::Edition::CURRENT);
+    parse.syntax_node().descendants_with_tokens().filter_map(|e| e.into_token())
+        .find(|t| matches!(t.kind(), ra_ap_syntax::SyntaxKind::IDENT | ra_ap_syntax::SyntaxKind::LIFETIME_IDENT)
+            && usize::from(t.text_range().start()) <= offset
+            && offset < usize::from(t.text_range().end()))
+        .and_then(|t| text.get(usize::from(t.text_range().start())..usize::from(t.text_range().end())))
 }
 
 fn source_change_to_preview(
@@ -276,6 +287,7 @@ fn source_change_to_preview(
     change: SourceChange,
 ) -> Result<RenamePreview> {
     let mut preview = RenamePreview::default();
+    preview.plan = plan::source_edit(analysis, vfs, &change)?;
 
     for (file_id, (text_edit, _snippet)) in &change.source_file_edits {
         let vfs_path = vfs.file_path(*file_id);
@@ -300,52 +312,6 @@ fn source_change_to_preview(
                 end_column: end.col + 1,
                 new_text: indel.insert.clone(),
             });
-        }
-    }
-
-    for fs_edit in &change.file_system_edits {
-        match fs_edit {
-            FileSystemEdit::CreateFile { dst, .. } => {
-                let anchor_path = vfs
-                    .file_path(dst.anchor)
-                    .as_path()
-                    .map(|p| p.to_path_buf().into())
-                    .unwrap_or_else(PathBuf::new);
-                preview.file_moves.push(RenameFileMove {
-                    from: PathBuf::new(),
-                    to_anchor: anchor_path,
-                    to_path: dst.path.clone(),
-                });
-            }
-            FileSystemEdit::MoveFile { src, dst } => {
-                let src_path = vfs
-                    .file_path(*src)
-                    .as_path()
-                    .map(|p| p.to_path_buf().into())
-                    .unwrap_or_else(PathBuf::new);
-                let anchor_path = vfs
-                    .file_path(dst.anchor)
-                    .as_path()
-                    .map(|p| p.to_path_buf().into())
-                    .unwrap_or_else(PathBuf::new);
-                preview.file_moves.push(RenameFileMove {
-                    from: src_path,
-                    to_anchor: anchor_path,
-                    to_path: dst.path.clone(),
-                });
-            }
-            FileSystemEdit::MoveDir { src, src_id: _, dst } => {
-                let anchor_path = vfs
-                    .file_path(dst.anchor)
-                    .as_path()
-                    .map(|p| p.to_path_buf().into())
-                    .unwrap_or_else(PathBuf::new);
-                preview.file_moves.push(RenameFileMove {
-                    from: PathBuf::from(src.path.as_str()),
-                    to_anchor: anchor_path,
-                    to_path: dst.path.clone(),
-                });
-            }
         }
     }
 
