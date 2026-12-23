@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > **This repository is archived.** It contains the legacy v1 `rust-analyzer`-based prototype.
 >
-> Active development has moved to the ground-up v2 three-repository rewrite (zero-subprocess static Cargo planner, native Rust hypergraph without `rust-analyzer`, compact 5-tool MCP surface + `rmc` CLI, and opt-in `PlanToken` semantic edits, licensed under `AGPL-3.0-only`):
+> Active development has moved to the ground-up v2 three-repository rewrite (zero-subprocess static Cargo planner, native Rust hypergraph without `rust-analyzer`, compact 5-tool MCP surface + `rmc` CLI, and opt-in `PlanToken` semantic edits, licensed under `MIT OR Apache-2.0`):
 >
 > - **[`molaco2/rust-code-mcp`](https://github.com/molaco2/rust-code-mcp)** — MCP server, hybrid BM25 + semantic search & `rmc` CLI
 > - **[`molaco2/rust-frontend`](https://github.com/molaco2/rust-frontend)** — native Rust parser, static Cargo planner, hypergraph & store
