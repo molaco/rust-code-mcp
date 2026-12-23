@@ -16,3 +16,14 @@
 .claude
 .codex
 .test/
+/.docs/
+/.plans/
+/.claudeignore
+/AGENTS.md
+/THEORY.md
+/THEORY_2.md
+/THEORY_3.md
+/final-architecture.md
+/future-tools.md
+/graph-truth-plan.md
+/reddit-post.md
