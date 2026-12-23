@@ -1,4 +1,15 @@
-# rust-code-mcp
+# rust-code-mcp (Archived v1)
+
+> [!IMPORTANT]
+> **This repository is archived.** It contains the legacy v1 `rust-analyzer`-based prototype.
+>
+> Active development has moved to the ground-up v2 three-repository rewrite (zero-subprocess static Cargo planner, native Rust hypergraph without `rust-analyzer`, compact 5-tool MCP surface + `rmc` CLI, and opt-in `PlanToken` semantic edits, licensed under `AGPL-3.0-only`):
+>
+> - **[`molaco2/rust-code-mcp`](https://github.com/molaco2/rust-code-mcp)** — MCP server, hybrid BM25 + semantic search & `rmc` CLI
+> - **[`molaco2/rust-frontend`](https://github.com/molaco2/rust-frontend)** — native Rust parser, static Cargo planner, hypergraph & store
+> - **[`molaco2/rust-edit`](https://github.com/molaco2/rust-edit)** — semantic edit engine, driver & standalone `rust-edit` CLI
+
+---
 
 An MCP server for searching and analyzing Rust codebases. Combines hybrid BM25 + vector search with a HIR-driven workspace **hypergraph** built on rust-analyzer, exposing 45+ tools for symbol navigation, call-graph traversal, structural audits, and semantic neighborhood queries.
 
